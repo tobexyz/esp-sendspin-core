@@ -6,8 +6,7 @@ the client session with the roles of a device. It is used by the ESP32 firmware 
 - [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
 - [esp-speaker](https://github.com/tobexyz/esp-speaker): the player (speaker) role.
 
-> **Status.** The session with the roles as plug-ins, the visualizer role, the player role with the sync controller and a FLAC decoder; both sister projects use it. Not yet released: they take
-> it from the branch `feat/flac`; a tagged release is to come.
+> **Status.** The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
 
 ## License
 

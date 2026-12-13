@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-#include "base64.h"
+#include "sp_base64.h"
 #include "json.h"
 
 namespace sp {

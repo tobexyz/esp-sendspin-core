@@ -4,7 +4,7 @@
 #include <cstring>
 #include <map>
 
-#include "base64.h"
+#include "sp_base64.h"
 #include "hash.h"
 
 namespace sp {

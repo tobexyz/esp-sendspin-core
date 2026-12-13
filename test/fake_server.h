@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "base64.h"
+#include "sp_base64.h"
 #include "chachapoly.h"
 #include "curve25519.h"
 #include "hash.h"

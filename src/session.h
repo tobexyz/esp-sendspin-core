@@ -1,6 +1,6 @@
-// The Sendspin client that is only a visualizer: the opening exchange (client/init, server/init, the Noise handshake with the Sentinel PSK),
-// the encrypted messages (hello, activation, state, clock, stream, visualizer data). It knows no sockets: the owner gives it the messages
-// of the WebSocket and sends what it asks to send.
+// The Sendspin client session: the opening exchange (client/init, server/init, the Noise handshake with the Sentinel PSK), the encrypted messages (hello,
+// activation, state, clock, stream) and the dispatch to the roles (see role.h: the visualizer, the player). It knows no sockets: the owner gives it the
+// messages of the WebSocket and sends what it asks to send.
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -9,20 +9,18 @@
 
 #include "clock.h"
 #include "noise.h"
-#include "visualizer.h"
+#include "role.h"
 
 namespace sp {
 
 struct SessionConfig {
-    std::string name = "Music visualizer";
-    std::string productName = "esp-musicvisualizer";
+    std::string name = "Sendspin device";
+    std::string productName = "esp-sendspin-core";
     std::string softwareVersion;
     uint8_t staticPrivate[32] = {0};
     uint8_t staticPublic[32] = {0};
     /// Whether a server that this client is not paired with may use it (the client's "unpaired access").
     bool allowUnpaired = true;
-    VizRequest request;
-    uint32_t bufferCapacity = 24 * 1024;
 };
 
 /// What the session needs of its owner.
@@ -36,11 +34,14 @@ public:
     virtual void randomBytes(uint8_t* out, size_t len) = 0;
 };
 
-class Session {
+class Session : public RoleContext {
 public:
     enum Phase { Idle, WaitServerInit, WaitNoise, WaitServerHello, WaitActivation, Active, Closed };
 
     Session(const SessionConfig& config, SessionHooks& hooks);
+
+    /// Adds a role (not owned; it must live as long as the session). Before {@link #start()}. The role gets the context of the session.
+    void addRole(Role* role);
 
     /// The WebSocket is open: sends client/init.
     void start();
@@ -56,16 +57,16 @@ public:
     const std::string& closeReason() const { return closeReason_; }
     const std::string& serverName() const { return serverName_; }
     const std::string& serverId() const { return serverId_; }
-    /// The server decided that this client visualizes (the role is active and the playback activity is declared).
-    bool visualizing() const { return roleActive_ && playback_ && viz_.active(); }
+    /// The server chose at least one role of this client.
     bool roleActive() const { return roleActive_; }
+    /// The server declared the playback activity (the data of the active roles may come).
     bool playback() const { return playback_; }
     bool hasClock() const { return clock_.hasEstimate(); }
-    int64_t serverNowMicros() { return clock_.serverTimeAt(hooks_.nowMicros()); }
-    /// What the display shows now.
-    VizView view() { return viz_.view(serverNowMicros()); }
-    VizStream& stream() { return viz_; }
-    /// Messages received, for the status page.
+    int64_t serverNowMicros() override { return clock_.serverTimeAt(hooks_.nowMicros()); }
+    int64_t localNowMicros() override { return hooks_.nowMicros(); }
+    void sendJson(const std::string& json) override;
+    void sendState() override;
+    /// Binary messages that a role took, for the status page.
     uint32_t frames() const { return frames_; }
 
 private:
@@ -74,16 +75,16 @@ private:
     void handleTransport(const uint8_t* data, size_t len);
     void handleMessage(int id, const uint8_t* body, size_t len);
     void handleJson(const uint8_t* body, size_t len);
-    void sendJson(const std::string& json);
     void sendMessage(int id, const uint8_t* body, size_t len);
     void onServerHello(const Json& payload);
     void onActivate(const Json& payload);
     void onStreamStart(const Json& payload);
     void onStreamClear(const Json& payload);
     void onStreamEnd(const Json& payload);
+    void onCommand(const Json& payload);
     void onServerTime(const Json& payload);
-    void sendState();
     void serveClock();
+    bool chosen(const Json& rolesFilter, const Role* role) const;
 
     SessionConfig cfg_;
     SessionHooks& hooks_;
@@ -97,11 +98,17 @@ private:
     std::unique_ptr<NoiseResponder> noise_;
     NoiseTransport transport_;
 
+    /// A role of this session: chosen by the server (listed in active_roles), and whether its data may come (chosen and the playback activity).
+    struct Slot {
+        Role* role;
+        bool chosen;
+        bool dataActive;
+    };
+    std::vector<Slot> roles_;
     bool roleActive_;
     bool playback_;
     bool stateSent_;
     ServerClock clock_;
-    VizStream viz_;
     uint32_t frames_;
     int64_t lastRx_;
     int64_t startedAt_;

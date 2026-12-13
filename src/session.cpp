@@ -20,6 +20,12 @@ const int64_t kBurstTimeout = 2000000;
 const int64_t kBurstInterval = 3000000;
 const char kSuite[] = "25519_ChaChaPoly_SHA256";
 
+/// The key of a role in the payloads ("player" for "player@v1").
+std::string keyOf(const char* id) {
+    std::string s(id);
+    return s.substr(0, s.find('@'));
+}
+
 Json message(const char* type, const Json& payload) {
     Json m = Json::object();
     m.set("type", Json::string(type));
@@ -53,12 +59,22 @@ void Session::close(const char* reason) {
     closeReason_ = reason;
     roleActive_ = false;
     playback_ = false;
-    viz_.end();
+    for (Slot& slot : roles_) {
+        if (slot.dataActive) slot.role->onActive(false);
+        slot.chosen = slot.dataActive = false;
+        slot.role->onStreamEnd();
+    }
     transport_.wipe();
     noise_.reset();
 }
 
 void Session::onDisconnected() { close("disconnected"); }
+
+void Session::addRole(Role* role) {
+    if (role == nullptr) return;
+    roles_.push_back(Slot{role, false, false});
+    role->bind(this);
+}
 
 void Session::start() {
     startedAt_ = lastRx_ = hooks_.nowMicros();
@@ -201,14 +217,15 @@ void Session::handleTransport(const uint8_t* data, size_t len) {
 
 void Session::handleMessage(int id, const uint8_t* body, size_t len) {
     if (id == kJsonId) return handleJson(body, len);
-    if (id >= kVizLoudness && id <= kVizPeak) {
-        if (!roleActive_ || !playback_) return;  // the data of a role that is not active, or without the playback activity, is ignored
-        VizStream::Result r = viz_.receive((uint8_t)id, body, len, serverNowMicros());
-        if (r == VizStream::ProtocolError) return close("visualizer message too short");
-        if (r == VizStream::Ok) frames_++;
+    for (Slot& slot : roles_) {
+        if (!slot.role->takesBinary(id)) continue;
+        if (!slot.dataActive) return;  // the data of a role that is not active, or without the playback activity, is ignored
+        int r = slot.role->onBinary(id, body, len);
+        if (r < 0) return close("invalid message of a role");
+        if (r > 0) frames_++;
         return;
     }
-    // audio, artwork and the rest belong to roles this client does not have
+    // artwork and the rest belong to roles this client does not have
 }
 
 void Session::handleJson(const uint8_t* body, size_t len) {
@@ -226,6 +243,7 @@ void Session::handleJson(const uint8_t* body, size_t len) {
     if (t == "stream/start") return onStreamStart(*payload);
     if (t == "stream/clear") return onStreamClear(*payload);
     if (t == "stream/end") return onStreamEnd(*payload);
+    if (t == "server/command") return onCommand(*payload);
     if (t == "noise/handshake") return close("a re-handshake is not supported");  // pairing is not implemented
     // group/update, server/state, server/command and unknown types are ignored
 }
@@ -237,7 +255,7 @@ void Session::onServerHello(const Json& payload) {
     Json hello = Json::object();
     hello.set("name", Json::string(cfg_.name));
     Json roles = Json::array();
-    roles.push(Json::string(kVisualizerRole));
+    for (const Slot& slot : roles_) roles.push(Json::string(slot.role->id()));
     hello.set("supported_roles", roles);
     Json methods = Json::object();
     methods.set("pairing_psk", Json::object());
@@ -245,9 +263,7 @@ void Session::onServerHello(const Json& payload) {
     Json unpaired = Json::object();
     unpaired.set("enabled", Json::boolean(cfg_.allowUnpaired));
     hello.set("unpaired_access", unpaired);
-    Json support = Json::object();
-    support.set("buffer_capacity", Json::integer(cfg_.bufferCapacity));
-    hello.set("visualizer@v1_support", support);
+    for (const Slot& slot : roles_) slot.role->addHello(hello);
     Json info = Json::object();
     info.set("product_name", Json::string(cfg_.productName));
     if (!cfg_.softwareVersion.empty()) info.set("software_version", Json::string(cfg_.softwareVersion));
@@ -272,13 +288,11 @@ void Session::onActivate(const Json& payload) {
             return close("unauthorized");
         }
     }
-    bool roleListed = true;  // an activation without active_roles leaves all the roles this client offered
-    if (const Json* roles = payload.get("active_roles")) {
-        if (!roles->isArray() || roles->size() > 16) return close("bad active_roles");
-        roleListed = false;
-        for (size_t i = 0; i < roles->size(); i++) {
-            if (!roles->at(i).isString()) return close("bad active_roles");
-            if (roles->at(i).asString() == kVisualizerRole) roleListed = true;
+    const Json* activeRoles = payload.get("active_roles");  // without it all the roles this client offered stay
+    if (activeRoles != nullptr) {
+        if (!activeRoles->isArray() || activeRoles->size() > 16) return close("bad active_roles");
+        for (size_t i = 0; i < activeRoles->size(); i++) {
+            if (!activeRoles->at(i).isString()) return close("bad active_roles");
         }
     }
     if (pairing) {
@@ -293,11 +307,22 @@ void Session::onActivate(const Json& payload) {
         sendJson(message("client/goodbye", g).dump());
         return close("pairing required");
     }
-    bool wasActive = roleActive_ && playback_;
-    roleActive_ = roleListed;
+    roleActive_ = false;
     playback_ = playback;
-    if (!roleActive_ || !playback_) {
-        if (wasActive) viz_.end();
+    for (Slot& slot : roles_) {
+        bool listed = activeRoles == nullptr;
+        if (activeRoles != nullptr) {
+            for (size_t i = 0; i < activeRoles->size(); i++) {
+                if (activeRoles->at(i).asString() == slot.role->id()) listed = true;
+            }
+        }
+        slot.chosen = listed;
+        roleActive_ = roleActive_ || listed;
+        bool data = listed && playback;
+        if (data != slot.dataActive) {
+            slot.dataActive = data;
+            slot.role->onActive(data);
+        }
     }
     phase_ = Active;
     if (roleActive_ && !stateSent_) {
@@ -309,45 +334,61 @@ void Session::onActivate(const Json& payload) {
 }
 
 void Session::sendState() {
+    if (phase_ == Closed || phase_ < WaitActivation) return;
     Json p = Json::object();
     p.set("available", Json::boolean(true));
-    p.set("visualizer", vizStateObject(cfg_.request));
+    for (const Slot& slot : roles_) {
+        if (slot.chosen) slot.role->addState(p);
+    }
     sendJson(message("client/state", p).dump());
 }
 
+/// Whether a role is addressed by the {@code roles} filter of a stream message (no filter: every role).
+bool Session::chosen(const Json& rolesFilter, const Role* role) const {
+    if (!rolesFilter.isArray()) return true;
+    for (size_t i = 0; i < rolesFilter.size(); i++) {
+        if (rolesFilter.at(i).isString() && rolesFilter.at(i).asString() == role->id()) return true;
+    }
+    return false;
+}
+
 void Session::onStreamStart(const Json& payload) {
-    VizConfig config;
-    int r = vizParseStreamStart(payload, config);
-    if (r < 0) return close("bad visualizer object");
-    if (r == 0 || !roleActive_ || !playback_) return;
-    viz_.start(config);
+    for (Slot& slot : roles_) {
+        int r = slot.role->onStreamStart(payload, slot.dataActive);
+        if (r < 0) return close("bad stream/start object of a role");
+    }
 }
 
 void Session::onStreamClear(const Json& payload) {
-    if (!roleActive_ || !viz_.active()) return;
-    if (const Json* roles = payload.get("roles")) {
-        if (!roles->isArray()) return close("bad roles");
-        bool ours = false;
-        for (size_t i = 0; i < roles->size(); i++) {
-            if (roles->at(i).isString() && roles->at(i).asString() == kVisualizerRole) ours = true;
-        }
-        if (!ours) return;
+    const Json* roles = payload.get("roles");
+    if (roles != nullptr && !roles->isArray()) return close("bad roles");
+    Json none;
+    std::vector<Slot*> addressed;
+    for (Slot& slot : roles_) {
+        if (slot.dataActive && chosen(roles != nullptr ? *roles : none, slot.role)) addressed.push_back(&slot);
     }
+    if (addressed.empty()) return;
     const Json* from = payload.get("from_timestamp");
     if (from != nullptr && !from->isInt()) return close("bad from_timestamp");
-    viz_.clear(from != nullptr, from != nullptr ? from->asInt() : 0);
+    for (Slot* slot : addressed) slot->role->onStreamClear(from != nullptr, from != nullptr ? from->asInt() : 0);
 }
 
 void Session::onStreamEnd(const Json& payload) {
-    if (const Json* roles = payload.get("roles")) {
-        if (!roles->isArray()) return close("bad roles");
-        bool ours = false;
-        for (size_t i = 0; i < roles->size(); i++) {
-            if (roles->at(i).isString() && roles->at(i).asString() == kVisualizerRole) ours = true;
-        }
-        if (!ours) return;
+    const Json* roles = payload.get("roles");
+    if (roles != nullptr && !roles->isArray()) return close("bad roles");
+    Json none;
+    for (Slot& slot : roles_) {
+        if (chosen(roles != nullptr ? *roles : none, slot.role)) slot.role->onStreamEnd();
     }
-    viz_.end();
+}
+
+void Session::onCommand(const Json& payload) {
+    for (Slot& slot : roles_) {
+        if (!slot.chosen) continue;
+        std::string key = keyOf(slot.role->id());
+        const Json* command = payload.get(key.c_str());
+        if (command != nullptr && command->isObject()) slot.role->onCommand(*command);
+    }
 }
 
 void Session::onServerTime(const Json& payload) {
@@ -396,6 +437,7 @@ void Session::tick() {
     if (phase_ == WaitActivation && now - startedAt_ > 2 * kHandshakeLimit) return close("not activated in time");
     if (phase_ == Active && roleActive_ && now - lastRx_ > kIdleLimit) return close("no traffic");  // the clock answers every 3 s
     serveClock();
+    for (Slot& slot : roles_) slot.role->tick(now);
 }
 
 }  // namespace sp

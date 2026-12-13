@@ -134,22 +134,22 @@ TEST(session_shows_frames_when_their_time_has_come) {
     CHECK(r.handshake());
     activate(r);
     startStream(r);
-    CHECK(r.session->visualizing());
+    CHECK(r.viz->visualizing());
     int64_t now = r.session->serverNowMicros();
     sendFrame(r, sp::kVizLoudness, now + 1000, {0x80, 0x00});
     sendFrame(r, sp::kVizSpectrum, now + 1000, {0, 1, 0, 2, 0, 3, 0xff, 0xff});
     sendFrame(r, sp::kVizPeak, now + 1000, {255});
-    sp::VizView before = r.session->view();
+    sp::VizView before = r.viz->view();
     CHECK_EQ(before.loudness, -1);
     r.wire.now += 1000;
-    sp::VizView v = r.session->view();
+    sp::VizView v = r.viz->view();
     CHECK(v.active);
     CHECK_EQ(v.loudness, 32768);
     CHECK_EQ(v.spectrum.size(), (size_t)4);
     CHECK_EQ((int)v.spectrum[3], 65535);
     CHECK(v.peak > 0.99f);
     r.wire.now += 300000;
-    CHECK(r.session->view().peak == 0.f);
+    CHECK(r.viz->view().peak == 0.f);
 }
 
 TEST(session_ignores_visualizer_data_without_the_playback_activity_or_the_role) {
@@ -158,17 +158,17 @@ TEST(session_ignores_visualizer_data_without_the_playback_activity_or_the_role) 
         CHECK(r.handshake());
         activate(r, false);
         startStream(r);  // a stream without the activity is not the server's to start
-        CHECK(!r.session->visualizing());
+        CHECK(!r.viz->visualizing());
         sendFrame(r, sp::kVizLoudness, 5000000000LL, {1, 1});
         CHECK(!r.session->closed());
-        CHECK_EQ(r.session->stream().buffered(), (size_t)0);
+        CHECK_EQ(r.viz->stream().buffered(), (size_t)0);
     }
     {
         Rig r;
         CHECK(r.handshake());
         activate(r, true, "[]");
         startStream(r);
-        CHECK(!r.session->visualizing());
+        CHECK(!r.viz->visualizing());
         sendFrame(r, sp::kVizLoudness, 5000000000LL, {1, 1});
         CHECK(!r.session->closed());
     }
@@ -182,11 +182,11 @@ TEST(session_drops_the_stream_when_the_activity_or_the_role_goes) {
     int64_t now = r.session->serverNowMicros();
     sendFrame(r, sp::kVizLoudness, now + 100, {0, 9});
     r.wire.now += 100;
-    CHECK_EQ(r.session->view().loudness, 9);
+    CHECK_EQ(r.viz->view().loudness, 9);
     r.sendJson("server/activate", "{\"activities\":[],\"active_roles\":[\"visualizer@v1\"]}");
-    CHECK(!r.session->view().active);
+    CHECK(!r.viz->view().active);
     startStream(r);  // ignored: no activity
-    CHECK(!r.session->view().active);
+    CHECK(!r.viz->view().active);
 }
 
 TEST(session_clear_and_end_follow_the_role) {
@@ -199,18 +199,18 @@ TEST(session_clear_and_end_follow_the_role) {
     sendFrame(r, sp::kVizLoudness, now + 200, {0, 2});
     sendFrame(r, sp::kVizLoudness, now + 300, {0, 3});
     r.sendJson("stream/clear", "{\"roles\":[\"player@v1\"]}");  // not ours
-    CHECK_EQ(r.session->stream().buffered(), (size_t)3);
+    CHECK_EQ(r.viz->stream().buffered(), (size_t)3);
     r.sendJson("stream/clear", "{\"roles\":[\"visualizer@v1\"],\"from_timestamp\":" + std::to_string(now + 200) + "}");
-    CHECK_EQ(r.session->stream().buffered(), (size_t)1);
+    CHECK_EQ(r.viz->stream().buffered(), (size_t)1);
     r.sendJson("stream/clear", "{}");  // no role named: all roles
-    CHECK_EQ(r.session->stream().buffered(), (size_t)0);
+    CHECK_EQ(r.viz->stream().buffered(), (size_t)0);
     r.sendJson("stream/end", "{\"roles\":[\"player@v1\"]}");
-    CHECK(r.session->stream().active());
+    CHECK(r.viz->stream().active());
     r.sendJson("stream/end", "{\"roles\":[\"visualizer@v1\"]}");
-    CHECK(!r.session->stream().active());
+    CHECK(!r.viz->stream().active());
     startStream(r);
     r.sendJson("stream/end", "{}");
-    CHECK(!r.session->stream().active());
+    CHECK(!r.viz->stream().active());
 }
 
 TEST(session_a_short_visualizer_message_ends_the_connection) {
@@ -355,10 +355,10 @@ TEST(session_reads_a_message_in_fragments) {
     c.insert(c.end(), t.begin() + 40, t.end());
     r.send(1, a);
     r.send(1, b);
-    CHECK(!r.session->stream().active());
+    CHECK(!r.viz->stream().active());
     r.send(1, c);
-    CHECK(r.session->stream().active());
-    CHECK_EQ(r.session->stream().config().rateMax, 20);
+    CHECK(r.viz->stream().active());
+    CHECK_EQ(r.viz->stream().config().rateMax, 20);
 }
 
 TEST(session_a_broken_fragment_sequence_ends_the_connection) {

@@ -11,6 +11,7 @@
 #include "hash.h"
 #include "json.h"
 #include "noise.h"
+#include "role_visualizer.h"
 #include "session.h"
 
 namespace tst {
@@ -120,20 +121,26 @@ struct Rig {
     Wire wire;
     sp::SessionConfig cfg;
     std::unique_ptr<sp::Session> session;
+    std::unique_ptr<sp::VisualizerRole> viz;  // the visualizer role, unless the test asks for none
     uint8_t serverPriv[32], serverPub[32];
     sp::NoiseTransport transport;
     std::unique_ptr<TestInitiator> initiator;
     std::string clientInit, serverInit;
 
-    explicit Rig(bool allowUnpaired = true) {
+    explicit Rig(bool allowUnpaired = true, bool withVisualizer = true) {
         seqKey(cfg.staticPrivate, 1);
         sp::x25519Base(cfg.staticPublic, cfg.staticPrivate);
         cfg.allowUnpaired = allowUnpaired;
         cfg.name = "Strip";
         cfg.softwareVersion = "0.1";
+        cfg.productName = "esp-musicvisualizer";
         seqKey(serverPriv, 2);
         sp::x25519Base(serverPub, serverPriv);
         session.reset(new sp::Session(cfg, wire));
+        if (withVisualizer) {
+            viz.reset(new sp::VisualizerRole(sp::VizRequest(), 24 * 1024));
+            session->addRole(viz.get());
+        }
     }
 
     sp::Json parse(const std::string& text) {

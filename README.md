@@ -1,12 +1,13 @@
 # esp-sendspin-core
 
-The Sendspin protocol for small devices, in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise), WebSocket, JSON, the clock of the server, and
+*An ESP core library for Sendspin.* The client side of the Sendspin protocol for small devices, in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise), WebSocket, JSON, the clock of the server, and
 the client session with the roles of a device. It is used by the ESP32 firmware of the sister projects:
 
 - [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
 - [esp-speaker](https://github.com/tobexyz/esp-speaker): the player (speaker) role.
 
-> **Status.** The first state is a copy of `lib/sendspin_core` of esp-musicvisualizer (visualizer role only; the LED picture and the settings of the visualizer stay in that repository). Next: the roles become plug-ins and the player role is added; then esp-musicvisualizer switches to this library.
+> **Status.** The session with the roles as plug-ins, the visualizer role, the player role with the sync controller and a FLAC decoder; both sister projects use it. Not yet released: they take
+> it from the branch `feat/flac`; a tagged release is to come.
 
 ## License
 
@@ -25,3 +26,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on
 
 The crypto is tested against the RFC vectors (`test/gen_vectors.py` makes `test/vectors.inc` with Python's `cryptography`), the Noise handshake against the `noiseprotocol` package
 (`tools/noise_interop.py`), the rest with a fake server (`test/fake_server.h`).
+
+## Trademarks
+
+Sendspin is a trademark of the Open Home Foundation. This project is independent: it is not affiliated with, endorsed by or certified by the Open Home Foundation. It implements the open
+Sendspin protocol and names it to say what it is compatible with (see the [trademark policy](https://github.com/Sendspin/spec/blob/main/TRADEMARKS.md)); the identifiers of the protocol such as the
+mDNS type `_sendspin._tcp` are part of the protocol. The library contains no third-party code (the cryptography, the FLAC decoder and the rest are written for it, and checked against independent implementations in the tests; ffmpeg only made test data). All other names are the property of their owners.

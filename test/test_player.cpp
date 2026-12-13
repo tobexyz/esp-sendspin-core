@@ -355,3 +355,150 @@ TEST(player_in_a_session_the_roles_hello_state_stream_audio_and_commands_work_to
     CHECK(sink.has("end"));
     CHECK(!s.session->closed());
 }
+
+// ---- FLAC
+
+#include "flac_vectors.inc"
+#include "sp_base64.h"
+
+namespace {
+
+std::string flacStart(const FlacVector& v, int rate, const char* codec = "flac") {
+    std::string header = sp::base64Encode(v.header, v.headerLen);
+    return std::string("{\"player\":{\"codec\":\"") + codec + "\",\"sample_rate\":" + std::to_string(rate) + ",\"channels\":2,\"bit_depth\":16,\"codec_header\":\"" + header + "\"}}";
+}
+
+/// The audio chunk with a payload.
+std::vector<uint8_t> chunkWith(int64_t ts, const uint8_t* payload, size_t n) {
+    std::vector<uint8_t> out;
+    for (int i = 7; i >= 0; i--) out.push_back((uint8_t)((uint64_t)ts >> (8 * i)));
+    for (int i = 3; i >= 0; i--) out.push_back(0);
+    out.insert(out.end(), payload, payload + n);
+    return out;
+}
+
+struct SinkWithData : sp::PlayerSink {
+    std::vector<int16_t> pcm;
+    int chunks = 0;
+    int starts = 0;
+    bool start(const sp::PcmFormat&) override {
+        starts++;
+        return true;
+    }
+    bool chunk(int64_t, const uint8_t* d, size_t n) override {
+        chunks++;
+        const int16_t* s = (const int16_t*)d;
+        pcm.insert(pcm.end(), s, s + n / 2);
+        return true;
+    }
+    void clear(bool, int64_t) override {}
+    void end() override {}
+    void setVolume(int) override {}
+    void setMuted(bool) override {}
+    void setOutputDelayMs(int) override {}
+};
+
+}  // namespace
+
+TEST(player_flac_is_offered_first_when_it_is_enabled_and_not_otherwise) {
+    Rig r;
+    Json hello = Json::object();
+    r.role->addHello(hello);
+    CHECK_EQ(hello.get("player@v1_support")->get("supported_formats")->size(), (size_t)2);  // off by default
+    r.cfg.supportsFlac = true;
+    r.make();
+    Json h2 = Json::object();
+    r.role->addHello(h2);
+    const Json* f = h2.get("player@v1_support")->get("supported_formats");
+    CHECK_EQ(f->size(), (size_t)4);
+    CHECK_STR(f->at(0).get("codec")->asString(), "flac");
+    CHECK_EQ(f->at(0).get("sample_rate")->asInt(), (int64_t)48000);
+    CHECK_STR(f->at(1).get("codec")->asString(), "flac");
+    CHECK_EQ(f->at(1).get("sample_rate")->asInt(), (int64_t)44100);
+    CHECK_STR(f->at(2).get("codec")->asString(), "pcm");
+}
+
+TEST(player_flac_stream_decodes_the_chunks_into_pcm_for_the_sink) {
+    const FlacVector& v = kFlacVectors[5];  // 44100, 4608 per block, 9500 sample frames
+    SinkWithData sink;
+    FakeContext ctx;
+    sp::PlayerConfig cfg;
+    cfg.supportsFlac = true;
+    sp::PlayerRole role(cfg, sink);
+    role.bind(&ctx);
+    CHECK_EQ(role.onStreamStart(Rig::parse(flacStart(v, 44100)), true), 1);
+    CHECK(role.streaming());
+    CHECK(role.flac());
+    CHECK_EQ(sink.starts, 1);
+    // the whole stream as one chunk, and the result is what the decoder gives
+    std::vector<uint8_t> body = chunkWith(1000000, v.frames, v.framesLen);
+    CHECK_EQ(role.onBinary(4, body.data(), body.size()), 1);
+    CHECK_EQ(sink.pcm.size(), (size_t)v.sampleFrames * 2);
+    sp::FlacDecoder d;
+    CHECK(d.init(v.header, v.headerLen));
+    std::vector<int16_t> want;
+    CHECK(d.decode(v.frames, v.framesLen, want) > 0);
+    CHECK(sink.pcm == want);
+    CHECK_EQ(role.stats().chunks, (uint32_t)1);
+    CHECK_EQ(role.stats().wireBytes, (uint64_t)v.framesLen);
+    CHECK_EQ(role.stats().bytes, (uint64_t)want.size() * 2);
+    CHECK_EQ(role.stats().decodeErrors, (uint32_t)0);
+}
+
+TEST(player_flac_a_chunk_that_does_not_decode_is_dropped_and_the_stream_goes_on) {
+    const FlacVector& v = kFlacVectors[4];
+    SinkWithData sink;
+    FakeContext ctx;
+    sp::PlayerConfig cfg;
+    cfg.supportsFlac = true;
+    sp::PlayerRole role(cfg, sink);
+    role.bind(&ctx);
+    CHECK_EQ(role.onStreamStart(Rig::parse(flacStart(v, 48000)), true), 1);
+    std::vector<uint8_t> bad(v.frames, v.frames + v.framesLen);
+    bad[100] ^= 0xFF;
+    std::vector<uint8_t> body = chunkWith(1000000, bad.data(), bad.size());
+    CHECK_EQ(role.onBinary(4, body.data(), body.size()), 0);  // dropped, not a protocol error
+    CHECK_EQ(role.stats().decodeErrors, (uint32_t)1);
+    CHECK_EQ(sink.chunks, 0);
+    body = chunkWith(1000000, v.frames, v.framesLen);
+    CHECK_EQ(role.onBinary(4, body.data(), body.size()), 1);
+    CHECK_EQ(sink.chunks, 1);
+}
+
+TEST(player_flac_stream_start_is_refused_when_it_is_not_what_was_offered) {
+    const FlacVector& v = kFlacVectors[2];  // 48000
+    SinkWithData sink;
+    FakeContext ctx;
+    sp::PlayerConfig cfg;  // FLAC not offered
+    sp::PlayerRole role(cfg, sink);
+    role.bind(&ctx);
+    CHECK_EQ(role.onStreamStart(Rig::parse(flacStart(v, 48000)), true), -1);
+    cfg.supportsFlac = true;
+    sp::PlayerRole role2(cfg, sink);
+    role2.bind(&ctx);
+    CHECK_EQ(role2.onStreamStart(Rig::parse(flacStart(v, 44100)), true), -1);  // the header says 48000
+    CHECK_EQ(role2.onStreamStart(Rig::parse("{\"player\":{\"codec\":\"flac\",\"sample_rate\":48000,\"channels\":2,\"bit_depth\":16}}"), true), -1);  // no header
+    CHECK_EQ(role2.onStreamStart(Rig::parse("{\"player\":{\"codec\":\"flac\",\"sample_rate\":48000,\"channels\":2,\"bit_depth\":16,\"codec_header\":\"!!\"}}"), true), -1);
+    CHECK_EQ(role2.onStreamStart(Rig::parse(flacStart(v, 48000)), true), 1);
+    CHECK_EQ(role2.onStreamStart(Rig::parse("{\"player\":{\"codec\":\"opus\",\"sample_rate\":48000,\"channels\":2,\"bit_depth\":16}}"), true), -1);
+}
+
+TEST(base64_standard_decode_is_strict) {
+    std::vector<uint8_t> out;
+    CHECK(sp::base64Decode("TWFu", out));
+    CHECK_EQ(out.size(), (size_t)3);
+    CHECK(sp::base64Decode("TWE=", out));
+    CHECK_EQ(out.size(), (size_t)2);
+    CHECK(sp::base64Decode("TQ==", out));
+    CHECK_EQ(out.size(), (size_t)1);
+    CHECK(sp::base64Decode("", out));
+    CHECK(!sp::base64Decode("TWE", out));     // no padding
+    CHECK(!sp::base64Decode("TQ=A", out));    // data after padding
+    CHECK(!sp::base64Decode("TR==", out));    // non canonical trailing bits
+    CHECK(!sp::base64Decode("TW-u", out));    // not the alphabet
+    // a round trip
+    std::vector<uint8_t> data;
+    for (int i = 0; i < 300; i++) data.push_back((uint8_t)(i * 7));
+    CHECK(sp::base64Decode(sp::base64Encode(data.data(), data.size()), out));
+    CHECK(out == data);
+}

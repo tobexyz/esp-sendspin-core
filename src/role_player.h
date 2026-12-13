@@ -7,6 +7,7 @@
 #include <deque>
 #include <vector>
 
+#include "flac.h"
 #include "role.h"
 
 namespace sp {
@@ -30,6 +31,8 @@ struct PlayerConfig {
     int outputDelayMs = 0;           // 0 to 5000
     int requiredLeadTimeMs = 100;    // what the device needs from a start trigger to the first sample (a measured value, told to the server)
     int minBufferMs = 250;           // the start value; it follows the arrival delays of the chunks
+    /// Offer FLAC (16 bit, the rates and channels of {@code formats}) before PCM: the server then sends about half of the bytes.
+    bool supportsFlac = false;
     bool supportsVolume = true;
     bool supportsMute = true;
     bool supportsSetOutputDelay = true;
@@ -72,7 +75,9 @@ public:
         uint32_t chunks = 0;    // taken by the sink
         uint32_t dropped = 0;   // not wanted: outside a stream, not whole frames, no audio
         uint32_t overflow = 0;  // the sink had no room
-        uint64_t bytes = 0;
+        uint32_t decodeErrors = 0;  // FLAC chunks that did not decode (dropped)
+        uint64_t bytes = 0;     // of audio, after the decoding
+        uint64_t wireBytes = 0; // of audio chunks as they came (the payload)
     };
 
     PlayerRole(const PlayerConfig& config, PlayerSink& sink);
@@ -102,6 +107,7 @@ public:
     int minBufferMs() const { return minBufferMs_; }
     bool streaming() const { return streaming_; }
     const PcmFormat& format() const { return format_; }
+    bool flac() const { return flac_; }
     const Stats& stats() const { return stats_; }
 
 private:
@@ -118,6 +124,9 @@ private:
     int minBufferMs_;
     bool streaming_ = false;
     PcmFormat format_;
+    bool flac_ = false;           // the stream that runs is FLAC
+    FlacDecoder decoder_;
+    std::vector<int16_t> decoded_;
     Stats stats_;
     ArrivalStats arrival_;
     int sinceEvaluation_ = 0;

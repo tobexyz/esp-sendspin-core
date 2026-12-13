@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "sp_base64.h"
+
 namespace sp {
 
 namespace {
@@ -53,14 +55,19 @@ PlayerRole::PlayerRole(const PlayerConfig& config, PlayerSink& sink)
 void PlayerRole::addHello(Json& hello) {
     Json support = Json::object();
     Json formats = Json::array();
-    for (const PcmFormat& f : cfg_.formats) {
+    auto add = [&](const char* codec, const PcmFormat& f) {
         Json o = Json::object();
-        o.set("codec", Json::string("pcm"));
+        o.set("codec", Json::string(codec));
         o.set("channels", Json::integer(f.channels));
         o.set("sample_rate", Json::integer(f.sampleRate));
         o.set("bit_depth", Json::integer(f.bitDepth));
         formats.push(o);
+    };
+    if (cfg_.supportsFlac) {
+        for (const PcmFormat& f : cfg_.formats)
+            if (f.bitDepth == 16 && f.channels <= 2) add("flac", f);
     }
+    for (const PcmFormat& f : cfg_.formats) add("pcm", f);
     support.set("supported_formats", formats);
     support.set("buffer_capacity", Json::integer(cfg_.bufferCapacity));
     hello.set("player@v1_support", support);
@@ -93,7 +100,10 @@ int PlayerRole::onStreamStart(const Json& payload, bool active) {
     const Json* rate = p->get("sample_rate");
     const Json* channels = p->get("channels");
     const Json* depth = p->get("bit_depth");
-    if (codec == nullptr || !codec->isString() || codec->asString() != "pcm") return -1;  // only PCM is offered: nothing else may be selected
+    if (codec == nullptr || !codec->isString()) return -1;
+    bool wantFlac = codec->asString() == "flac";
+    if (!wantFlac && codec->asString() != "pcm") return -1;  // only what was offered may be selected
+    if (wantFlac && !cfg_.supportsFlac) return -1;
     if (rate == nullptr || !rate->isInt() || channels == nullptr || !channels->isInt() || depth == nullptr || !depth->isInt()) return -1;
     PcmFormat f;
     f.sampleRate = (int)rate->asInt();
@@ -102,7 +112,16 @@ int PlayerRole::onStreamStart(const Json& payload, bool active) {
     bool listed = false;
     for (const PcmFormat& ours : cfg_.formats) listed = listed || ours == f;
     if (!listed) return -1;  // "the format MUST be one the client listed"
+    if (wantFlac) {
+        // the codec header carries the "fLaC" marker and the STREAMINFO block; it must say the same as the format
+        const Json* header = p->get("codec_header");
+        std::vector<uint8_t> bytes;
+        if (header == nullptr || !header->isString() || !base64Decode(header->asString(), bytes)) return -1;
+        if (!decoder_.init(bytes.data(), bytes.size())) return -1;
+        if (decoder_.info().sampleRate != f.sampleRate || decoder_.info().channels != f.channels || decoder_.info().bitsPerSample != f.bitDepth) return -1;
+    }
     if (!active) return 1;
+    flac_ = wantFlac;
     if (!sink_.start(f)) {
         streaming_ = false;
         return 1;
@@ -122,6 +141,27 @@ int PlayerRole::onBinary(int id, const uint8_t* body, size_t len) {
     uint32_t sendAhead = beUint32(body + 8);
     const uint8_t* pcm = body + 12;
     size_t n = len - 12;
+    stats_.wireBytes += n;
+    if (flac_) {
+        if (n == 0) {
+            stats_.dropped++;
+            return 0;
+        }
+        decoded_.clear();
+        if (decoder_.decode(pcm, n, decoded_) < 0) {
+            stats_.decodeErrors++;  // a chunk that does not decode is dropped (the sync controller closes the gap); the connection goes on
+            return 0;
+        }
+        measure(timestamp, sendAhead);
+        size_t bytes = decoded_.size() * sizeof(int16_t);
+        if (!sink_.chunk(timestamp, (const uint8_t*)decoded_.data(), bytes)) {
+            stats_.overflow++;
+            return 0;
+        }
+        stats_.chunks++;
+        stats_.bytes += bytes;
+        return 1;
+    }
     int frame = format_.frameBytes();
     if (n == 0 || frame <= 0 || n % (size_t)frame != 0) {
         stats_.dropped++;

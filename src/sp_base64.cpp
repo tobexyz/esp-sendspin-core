@@ -69,4 +69,46 @@ bool base64UrlDecode(const std::string& text, std::vector<uint8_t>& out) {
     return acc == 0;  // the unused trailing bits must be zero
 }
 
+bool base64Decode(const std::string& text, std::vector<uint8_t>& out) {
+    out.clear();
+    if (text.size() % 4 != 0) return false;
+    auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    size_t n = text.size();
+    for (size_t i = 0; i < n; i += 4) {
+        bool last = i + 4 == n;
+        int pad = 0;
+        if (last) {
+            if (text[i + 3] == '=') pad = (text[i + 2] == '=') ? 2 : 1;
+        }
+        int v[4];
+        for (int k = 0; k < 4; k++) {
+            if (k >= 4 - pad) {
+                v[k] = 0;
+                continue;
+            }
+            v[k] = value(text[i + (size_t)k]);
+            if (v[k] < 0) {
+                out.clear();
+                return false;
+            }
+        }
+        if ((pad == 2 && (v[1] & 0x0F) != 0) || (pad == 1 && (v[2] & 0x03) != 0)) {
+            out.clear();
+            return false;
+        }
+        uint32_t w = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) | ((uint32_t)v[2] << 6) | (uint32_t)v[3];
+        out.push_back((uint8_t)(w >> 16));
+        if (pad < 2) out.push_back((uint8_t)(w >> 8));
+        if (pad < 1) out.push_back((uint8_t)w);
+    }
+    return true;
+}
+
 }  // namespace sp

@@ -18,6 +18,10 @@ public:
     virtual int64_t serverNowMicros() = 0;
     /// The monotonic clock of this device in microseconds.
     virtual int64_t localNowMicros() = 0;
+    /// Whether the clock of the server has been estimated (before that, serverNowMicros and localTimeOfServer are not meaningful).
+    virtual bool hasClock() = 0;
+    /// The time of this device at which the clock of the server shows this time (the time filter's server-to-local mapping).
+    virtual int64_t localTimeOfServer(int64_t serverMicros) = 0;
     /// Sends an encrypted JSON message ({"type":...,"payload":...}).
     virtual void sendJson(const std::string& json) = 0;
     /// Sends client/state again (the objects of all active roles): a role calls this when its state changed (a volume that was set on the device).

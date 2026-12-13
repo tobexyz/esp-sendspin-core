@@ -61,7 +61,8 @@ public:
     bool roleActive() const { return roleActive_; }
     /// The server declared the playback activity (the data of the active roles may come).
     bool playback() const { return playback_; }
-    bool hasClock() const { return clock_.hasEstimate(); }
+    bool hasClock() override { return clock_.hasEstimate(); }
+    int64_t localTimeOfServer(int64_t serverMicros) override { return serverMicros - clock_.offsetMicros(); }
     int64_t serverNowMicros() override { return clock_.serverTimeAt(hooks_.nowMicros()); }
     int64_t localNowMicros() override { return hooks_.nowMicros(); }
     void sendJson(const std::string& json) override;

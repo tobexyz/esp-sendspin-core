@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.16)
+project(esp_sendspin_core_tests CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+
+file(GLOB CORE_SRC ${CMAKE_SOURCE_DIR}/src/*.cpp)
+add_library(sendspin_core STATIC ${CORE_SRC})
+target_include_directories(sendspin_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
+
+file(GLOB TEST_SRC ${CMAKE_SOURCE_DIR}/test/*.cpp)
+add_executable(unit_tests ${TEST_SRC})
+target_link_libraries(unit_tests sendspin_core)
+target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/test)
+
+enable_testing()
+add_test(NAME unit_tests COMMAND unit_tests)
+
+add_executable(noise_cli tools/noise_cli.cpp)
+target_link_libraries(noise_cli sendspin_core)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import noise.connection, cryptography" RESULT_VARIABLE PY_NOISE_RC OUTPUT_QUIET ERROR_QUIET)
+  if(PY_NOISE_RC EQUAL 0)
+    add_test(NAME noise_interop COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/noise_interop.py $<TARGET_FILE:noise_cli>)
+  else()
+    message(STATUS "noise_interop test skipped: pip install noiseprotocol cryptography")
+  endif()
+endif()

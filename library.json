@@ -1,0 +1,11 @@
+{
+  "name": "esp-sendspin-core",
+  "version": "0.1.0",
+  "description": "The Sendspin protocol for small devices: Noise, WebSocket, JSON, the clock of the server and the client session with its roles. Portable C++17.",
+  "keywords": "sendspin, audio, esp32",
+  "repository": { "type": "git", "url": "https://github.com/tobexyz/esp-sendspin-core.git" },
+  "license": "GPL-3.0-or-later",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": { "flags": "-std=gnu++17" }
+}

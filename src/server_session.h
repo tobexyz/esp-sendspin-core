@@ -21,6 +21,12 @@ struct ServerSessionConfig {
     std::string name = "Sendspin server";
     uint8_t staticPrivate[32] = {0};
     uint8_t staticPublic[32] = {0};
+    /// The roles this connection serves: the stream to a player, the commands of a controller. A client is activated for those of its roles that are served here.
+    bool servePlayer = true;
+    bool serveController = false;
+    /// The group this client is part of, as group/update tells it: 32 random bytes in base64url (43 characters) and a name of at most 64 bytes.
+    std::string groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    std::string groupName = "Sendspin";
 };
 
 /// A format of the player as the client listed it in client/hello.
@@ -39,6 +45,7 @@ struct ClientInfo {
     std::vector<std::string> roles;  // supported_roles, for example "player@v1"
     bool unpairedAccess = false;     // the client takes a server that it is not paired with
     bool hasPlayer = false;
+    bool hasController = false;
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
     uint32_t bufferCapacity = 0;         // player@v1_support.buffer_capacity: the most bytes of chunks that may be outstanding
     bool hasRole(const char* id) const;
@@ -55,6 +62,28 @@ struct PlayerState {
     std::vector<std::string> commands;  // supported_commands
 };
 
+/// The controller object of server/state: what a controller client is told about the group.
+struct ControllerState {
+    std::vector<std::string> commands;  // supported_commands, subset of play pause stop next previous volume mute repeat_off repeat_one repeat_all shuffle unshuffle switch seek seek_relative
+    int volume = 100;                   // of the whole group, 0 to 100
+    bool muted = false;
+    std::string repeat = "off";         // off, one, all
+    bool shuffle = false;
+    int seekMaxMs = -1;                 // -1: not seekable (no field)
+    bool operator==(const ControllerState& o) const {
+        return commands == o.commands && volume == o.volume && muted == o.muted && repeat == o.repeat && shuffle == o.shuffle && seekMaxMs == o.seekMaxMs;
+    }
+};
+
+/// A command of a controller client (client/command, controller object) that the server offered and that is well formed.
+struct ControllerCommand {
+    std::string command;
+    int volume = -1;       // for "volume", 0 to 100
+    int mute = -1;         // for "mute": 1 or 0
+    int64_t positionMs = -1;  // for "seek"
+    int64_t offsetMs = 0;     // for "seek_relative"
+};
+
 class ServerSessionListener {
 public:
     virtual ~ServerSessionListener() {}
@@ -63,6 +92,8 @@ public:
     /// A client/state with the object of the player (also the first one).
     virtual void onPlayerState(const PlayerState& state) {}
     virtual void onClosed(const std::string& reason) {}
+    /// A controller client sent a command that is in the supported commands and well formed (others are ignored, as the specification demands).
+    virtual void onControllerCommand(const ControllerCommand& command) {}
 };
 
 class ServerSession {
@@ -105,9 +136,19 @@ public:
     /// stream/end: the client goes quiet.
     void endStream();
 
+    // ---- the controller role
+
+    bool controllerActive() const { return controllerActive_; }
+    /// The state that controller clients are told; sent when the role is activated and again whenever it changes (not when it is the same).
+    void setControllerState(const ControllerState& state);
+
+    // ---- the group
+
+    /// The state of the group of this client: group/update is sent after the activation and whenever it changes.
+    void setGroup(bool playing, const std::string& groupName);
+
     // ---- the rest of what a server tells the player
 
-    void sendGroupUpdate(bool playing, const std::string& groupId, const std::string& groupName);
     void sendVolume(int percent);
     void sendMute(bool muted);
     void sendOutputDelay(int ms);
@@ -130,6 +171,9 @@ private:
     void onClientHello(const Json& payload);
     void onClientState(const Json& payload);
     void onClientTime(const Json& payload);
+    void onClientCommand(const Json& payload);
+    void sendControllerState();
+    void sendGroupUpdate();
     void sendMessage(int id, const uint8_t* body, size_t len);
     void sendJson(const std::string& json);
     bool canStream() const;
@@ -151,6 +195,14 @@ private:
     ClientInfo client_;
     PlayerState player_;
     bool activated_;
+    bool controllerActive_;
+    ControllerState controllerState_;
+    bool controllerStateSent_;
+    bool groupPlaying_;
+    std::string groupName_;
+    bool groupSent_;
+    bool groupSentPlaying_;
+    std::string groupSentName_;
 
     bool streaming_;
     std::deque<std::pair<int64_t, uint32_t>> outstanding_;  // (timestamp, bytes) of the chunks that are still ahead

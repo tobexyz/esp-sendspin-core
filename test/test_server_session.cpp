@@ -312,7 +312,7 @@ TEST(server_session_commands_reach_the_player) {
 TEST(server_session_group_update_is_accepted_by_the_client) {
     Pair p;
     CHECK(p.connect());
-    p.server->sendGroupUpdate(true, "g1", "Living room");
+    p.server->setGroup(true, "Living room");
     p.pump();
     CHECK(p.client->phase() == sp::Session::Active);
 }
@@ -377,4 +377,239 @@ TEST(server_session_ends_the_stream_when_the_connection_is_gone) {
     CHECK(p.server->closed());
     CHECK(!p.server->streaming());
     CHECK_EQ(p.listener.closed, std::string("disconnected"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the controller role
+
+namespace {
+
+/// A client with the controller role, for the tests: it records what the server sends and sends commands.
+struct TestController : sp::Role {
+    sp::RoleContext* ctx = nullptr;
+    std::vector<sp::Json> states;
+    std::vector<sp::Json> groups;
+    const char* id() const override { return "controller@v1"; }
+    void bind(sp::RoleContext* c) override { ctx = c; }
+    void onServerState(const sp::Json& payload) override { states.push_back(payload); }
+    void onGroupUpdate(const sp::Json& payload) override { groups.push_back(payload); }
+    void command(const std::string& controllerObject) { ctx->sendJson("{\"type\":\"client/command\",\"payload\":{\"controller\":" + controllerObject + "}}"); }
+};
+
+struct ControllerListener : Listener {
+    std::vector<sp::ControllerCommand> commands;
+    void onControllerCommand(const sp::ControllerCommand& c) override { commands.push_back(c); }
+};
+
+struct ControllerPair {
+    tst::Wire serverWire, clientWire;
+    sp::ServerSessionConfig serverCfg;
+    sp::SessionConfig clientCfg;
+    TestController controller;
+    ControllerListener listener;
+    std::unique_ptr<sp::ServerSession> server;
+    std::unique_ptr<sp::Session> client;
+
+    explicit ControllerPair(bool serveController = true, bool servePlayer = false) {
+        seqKey(serverCfg.staticPrivate, 2);
+        sp::x25519Base(serverCfg.staticPublic, serverCfg.staticPrivate);
+        serverCfg.name = "Test server";
+        serverCfg.serveController = serveController;
+        serverCfg.servePlayer = servePlayer;
+        serverCfg.groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        serverCfg.groupName = "Multiroom";
+        seqKey(clientCfg.staticPrivate, 1);
+        sp::x25519Base(clientCfg.staticPublic, clientCfg.staticPrivate);
+        clientCfg.name = "Remote";
+        clientCfg.allowUnpaired = true;
+        server.reset(new sp::ServerSession(serverCfg, serverWire));
+        server->setListener(&listener);
+        client.reset(new sp::Session(clientCfg, clientWire));
+        client->addRole(&controller);
+    }
+
+    void pump() {
+        for (int round = 0; round < 200; round++) {
+            bool any = false;
+            while (!serverWire.texts.empty()) {
+                std::string t = serverWire.texts.front();
+                serverWire.texts.pop_front();
+                client->onMessage(true, (const uint8_t*)t.data(), t.size());
+                any = true;
+            }
+            while (!serverWire.binaries.empty()) {
+                std::vector<uint8_t> b = serverWire.binaries.front();
+                serverWire.binaries.pop_front();
+                client->onMessage(false, b.data(), b.size());
+                any = true;
+            }
+            while (!clientWire.texts.empty()) {
+                std::string t = clientWire.texts.front();
+                clientWire.texts.pop_front();
+                server->onMessage(true, (const uint8_t*)t.data(), t.size());
+                any = true;
+            }
+            while (!clientWire.binaries.empty()) {
+                std::vector<uint8_t> b = clientWire.binaries.front();
+                clientWire.binaries.pop_front();
+                server->onMessage(false, b.data(), b.size());
+                any = true;
+            }
+            if (!any) break;
+        }
+    }
+
+    bool connect() {
+        server->start();
+        client->start();
+        pump();
+        return server->active() && client->phase() == sp::Session::Active;
+    }
+
+    sp::ControllerState state() {
+        sp::ControllerState s;
+        s.commands = {"play", "pause", "stop", "volume", "mute"};
+        s.volume = 55;
+        s.muted = false;
+        return s;
+    }
+};
+
+}  // namespace
+
+TEST(controller_gets_its_state_and_the_group_when_it_is_activated) {
+    ControllerPair p;
+    p.server->setControllerState(p.state());
+    p.server->setGroup(false, "Multiroom");
+    CHECK(p.connect());
+    CHECK_EQ(p.listener.ready, 1);
+    CHECK(p.server->controllerActive());
+    CHECK(p.server->client().hasController);
+    CHECK(!p.server->client().hasPlayer);
+    CHECK_EQ(p.controller.states.size(), (size_t)1);
+    const sp::Json* c = p.controller.states[0].get("controller");
+    CHECK(c != nullptr && c->isObject());
+    CHECK_EQ(c->get("volume")->asInt(), (int64_t)55);
+    CHECK(!c->get("muted")->asBool());
+    CHECK_EQ(c->get("repeat")->asString(), std::string("off"));
+    CHECK_EQ(c->get("supported_commands")->size(), (size_t)5);
+    CHECK(c->get("seek_max_ms") == nullptr);  // no seek: the input is a stream
+    CHECK_EQ(p.controller.groups.size(), (size_t)1);
+    CHECK_EQ(p.controller.groups[0].get("playback_state")->asString(), std::string("stopped"));
+    CHECK_EQ(p.controller.groups[0].get("group_id")->asString().size(), (size_t)43);
+    CHECK_EQ(p.controller.groups[0].get("group_name")->asString(), std::string("Multiroom"));
+}
+
+TEST(controller_hears_of_changes_and_only_of_changes) {
+    ControllerPair p;
+    p.server->setControllerState(p.state());
+    CHECK(p.connect());
+    size_t before = p.controller.states.size();
+    p.server->setControllerState(p.state());  // the same: nothing is sent
+    p.pump();
+    CHECK_EQ(p.controller.states.size(), before);
+    sp::ControllerState changed = p.state();
+    changed.volume = 80;
+    changed.muted = true;
+    p.server->setControllerState(changed);
+    p.pump();
+    CHECK_EQ(p.controller.states.size(), before + 1);
+    CHECK_EQ(p.controller.states.back().get("controller")->get("volume")->asInt(), (int64_t)80);
+    CHECK(p.controller.states.back().get("controller")->get("muted")->asBool());
+    size_t groups = p.controller.groups.size();
+    p.server->setGroup(true, "Multiroom");
+    p.server->setGroup(true, "Multiroom");  // the same again
+    p.pump();
+    CHECK_EQ(p.controller.groups.size(), groups + 1);
+    CHECK_EQ(p.controller.groups.back().get("playback_state")->asString(), std::string("playing"));
+}
+
+TEST(controller_commands_reach_the_owner) {
+    ControllerPair p;
+    p.server->setControllerState(p.state());
+    CHECK(p.connect());
+    p.controller.command("{\"command\":\"play\"}");
+    p.controller.command("{\"command\":\"volume\",\"volume\":33}");
+    p.controller.command("{\"command\":\"mute\",\"mute\":true}");
+    p.pump();
+    CHECK_EQ(p.listener.commands.size(), (size_t)3);
+    CHECK_EQ(p.listener.commands[0].command, std::string("play"));
+    CHECK_EQ(p.listener.commands[1].command, std::string("volume"));
+    CHECK_EQ(p.listener.commands[1].volume, 33);
+    CHECK_EQ(p.listener.commands[2].command, std::string("mute"));
+    CHECK_EQ(p.listener.commands[2].mute, 1);
+}
+
+TEST(controller_commands_that_are_not_offered_or_not_valid_are_ignored) {
+    ControllerPair p;
+    p.server->setControllerState(p.state());
+    CHECK(p.connect());
+    p.controller.command("{\"command\":\"next\"}");                       // not in supported_commands
+    p.controller.command("{\"command\":\"volume\"}");                     // no volume
+    p.controller.command("{\"command\":\"volume\",\"volume\":101}");     // out of range
+    p.controller.command("{\"command\":\"volume\",\"volume\":-1}");
+    p.controller.command("{\"command\":\"mute\",\"mute\":\"yes\"}");     // not a boolean
+    p.controller.command("{\"command\":42}");
+    p.pump();
+    CHECK(p.listener.commands.empty());
+    CHECK(p.server->active());  // none of them ends the connection
+}
+
+TEST(server_without_the_controller_role_turns_a_controller_away) {
+    ControllerPair p(false, false);
+    p.server->start();
+    p.client->start();
+    p.pump();
+    CHECK(p.server->closed());
+    CHECK_EQ(p.server->closeReason(), std::string("no role to serve"));
+}
+
+TEST(player_and_controller_in_one_connection) {
+    // a client that has both roles: both are activated when the server serves both
+    tst::Wire serverWire, clientWire;
+    sp::ServerSessionConfig cfg;
+    seqKey(cfg.staticPrivate, 2);
+    sp::x25519Base(cfg.staticPublic, cfg.staticPrivate);
+    cfg.serveController = true;
+    cfg.servePlayer = true;
+    sp::SessionConfig ccfg;
+    seqKey(ccfg.staticPrivate, 1);
+    sp::x25519Base(ccfg.staticPublic, ccfg.staticPrivate);
+    RecordingSink sink;
+    sp::PlayerConfig pc;
+    sp::PlayerRole player(pc, sink);
+    TestController controller;
+    sp::ServerSession server(cfg, serverWire);
+    Listener listener;
+    server.setListener(&listener);
+    sp::Session client(ccfg, clientWire);
+    client.addRole(&player);
+    client.addRole(&controller);
+    server.start();
+    client.start();
+    for (int i = 0; i < 100; i++) {
+        while (!serverWire.texts.empty()) {
+            std::string t = serverWire.texts.front();
+            serverWire.texts.pop_front();
+            client.onMessage(true, (const uint8_t*)t.data(), t.size());
+        }
+        while (!serverWire.binaries.empty()) {
+            std::vector<uint8_t> b = serverWire.binaries.front();
+            serverWire.binaries.pop_front();
+            client.onMessage(false, b.data(), b.size());
+        }
+        while (!clientWire.texts.empty()) {
+            std::string t = clientWire.texts.front();
+            clientWire.texts.pop_front();
+            server.onMessage(true, (const uint8_t*)t.data(), t.size());
+        }
+        while (!clientWire.binaries.empty()) {
+            std::vector<uint8_t> b = clientWire.binaries.front();
+            clientWire.binaries.pop_front();
+            server.onMessage(false, b.data(), b.size());
+        }
+    }
+    CHECK(server.active());
+    CHECK(server.client().hasPlayer && server.client().hasController);
+    CHECK(server.controllerActive());
+    CHECK(server.startStream(sp::OfferedFormat{"pcm", sp::PcmFormat{48000, 2, 16}}));
 }

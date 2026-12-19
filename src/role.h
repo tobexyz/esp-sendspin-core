@@ -57,6 +57,11 @@ public:
     /// server/command: the object of the payload that is addressed to this role (while it is chosen).
     virtual void onCommand(const Json& command) {}
 
+    /// server/state: the object of the payload is for the roles that define one (the controller, the metadata); the role finds its object by its key. Called while chosen.
+    virtual void onServerState(const Json& payload) {}
+    /// group/update: the state of the group this client is part of. Called while chosen.
+    virtual void onGroupUpdate(const Json& payload) {}
+
     /// The role is active: the server chose it and declared the {@code playback} activity (data may come), or not any more.
     virtual void onActive(bool active) {}
     /// A few times a second.

@@ -56,7 +56,20 @@ bool ClientInfo::hasRole(const char* id) const {
 }
 
 ServerSession::ServerSession(const ServerSessionConfig& config, SessionHooks& hooks)
-    : cfg_(config), hooks_(hooks), listener_(nullptr), phase_(Idle), startedAt_(0), lastRx_(0), activated_(false), streaming_(false) {
+    : cfg_(config),
+      hooks_(hooks),
+      listener_(nullptr),
+      phase_(Idle),
+      startedAt_(0),
+      lastRx_(0),
+      activated_(false),
+      controllerActive_(false),
+      controllerStateSent_(false),
+      groupPlaying_(false),
+      groupSent_(false),
+      groupSentPlaying_(false),
+      streaming_(false) {
+    groupName_ = config.groupName;
     memset(clientStatic_, 0, sizeof(clientStatic_));
 }
 
@@ -197,6 +210,7 @@ void ServerSession::handleJson(const uint8_t* body, size_t len) {
     if (phase_ != Active) return close("client/hello expected");
     if (t == "client/state") return onClientState(*payload);
     if (t == "client/time") return onClientTime(*payload);
+    if (t == "client/command") return onClientCommand(*payload);
     if (t == "client/goodbye") return close("the client said goodbye");
     // client/command (the controller role), pair/... and unknown types are ignored
 }
@@ -219,6 +233,7 @@ void ServerSession::onClientHello(const Json& payload) {
         client_.softwareVersion = str(info->get("software_version"), 32);
     }
     client_.hasPlayer = client_.hasRole("player@v1");
+    client_.hasController = client_.hasRole("controller@v1");
     const Json* support = payload.get("player@v1_support");
     if (client_.hasPlayer && support != nullptr && support->isObject()) {
         const Json* formats = support->get("supported_formats");
@@ -245,18 +260,26 @@ void ServerSession::onClientHello(const Json& payload) {
         if (capacity != nullptr && capacity->isInt() && capacity->asInt() > 0) client_.bufferCapacity = (uint32_t)capacity->asInt();
     }
     if (!client_.unpairedAccess) return close("pairing required");  // pairing is not implemented in this server yet
-    if (!client_.hasPlayer || client_.formats.empty() || client_.bufferCapacity == 0) return close("no player role to serve");
+    bool player = cfg_.servePlayer && client_.hasPlayer && !client_.formats.empty() && client_.bufferCapacity > 0;
+    bool controller = cfg_.serveController && client_.hasController;
+    if (!player && !controller) return close("no role to serve");
+    if (!player) client_.hasPlayer = false;  // not served: streams are not started on this connection
 
     Json activate = Json::object();
     Json activities = Json::array();
     activities.push(Json::string("playback"));
     activate.set("activities", activities);
     Json active = Json::array();
-    active.push(Json::string("player@v1"));
+    if (player) active.push(Json::string("player@v1"));
+    if (controller) active.push(Json::string("controller@v1"));
     activate.set("active_roles", active);
     activated_ = true;
+    controllerActive_ = controller;
     phase_ = Active;
     sendJson(message("server/activate", activate).dump());
+    // the group first, then the state of the controller role (the specification wants both promptly after the activation)
+    sendGroupUpdate();
+    if (controllerActive_) sendControllerState();
     if (listener_ != nullptr) listener_->onReady();
 }
 
@@ -295,6 +318,76 @@ void ServerSession::onClientTime(const Json& payload) {
     r.set("server_transmitted", Json::integer(hooks_.nowMicros()));
     sendJson(message("server/time", r).dump());
     stats_.clockAnswers++;
+}
+
+void ServerSession::onClientCommand(const Json& payload) {
+    const Json* c = payload.get("controller");
+    if (c == nullptr || !controllerActive_ || !c->isObject()) return;
+    const Json* name = c->get("command");
+    if (name == nullptr || !name->isString()) return;
+    ControllerCommand cmd;
+    cmd.command = name->asString();
+    bool offered = false;
+    for (const std::string& s : controllerState_.commands) offered = offered || s == cmd.command;
+    if (!offered) return;  // "the server MUST ignore commands absent from its supported_commands"
+    if (cmd.command == "volume") {
+        const Json* v = c->get("volume");
+        if (v == nullptr || !v->isInt() || v->asInt() < 0 || v->asInt() > 100) return;
+        cmd.volume = (int)v->asInt();
+    } else if (cmd.command == "mute") {
+        const Json* m = c->get("mute");
+        if (m == nullptr || !m->isBool()) return;
+        cmd.mute = m->asBool() ? 1 : 0;
+    } else if (cmd.command == "seek") {
+        const Json* p = c->get("position_ms");
+        if (p == nullptr || !p->isInt() || p->asInt() < 0 || (controllerState_.seekMaxMs >= 0 && p->asInt() > controllerState_.seekMaxMs)) return;
+        cmd.positionMs = p->asInt();
+    } else if (cmd.command == "seek_relative") {
+        const Json* o = c->get("offset_ms");
+        if (o == nullptr || !o->isInt()) return;
+        cmd.offsetMs = o->asInt();
+    }
+    if (listener_ != nullptr) listener_->onControllerCommand(cmd);
+}
+
+void ServerSession::setControllerState(const ControllerState& state) {
+    if (controllerStateSent_ && state == controllerState_) return;
+    controllerState_ = state;
+    if (controllerActive_ && phase_ == Active) sendControllerState();
+}
+
+void ServerSession::sendControllerState() {
+    Json o = Json::object();
+    Json commands = Json::array();
+    for (const std::string& s : controllerState_.commands) commands.push(Json::string(s));
+    o.set("supported_commands", commands);
+    o.set("volume", Json::integer(controllerState_.volume < 0 ? 0 : controllerState_.volume > 100 ? 100 : controllerState_.volume));
+    o.set("muted", Json::boolean(controllerState_.muted));
+    o.set("repeat", Json::string(controllerState_.repeat));
+    o.set("shuffle", Json::boolean(controllerState_.shuffle));
+    if (controllerState_.seekMaxMs >= 0) o.set("seek_max_ms", Json::integer(controllerState_.seekMaxMs));
+    Json p = Json::object();
+    p.set("controller", o);
+    sendJson(message("server/state", p).dump());
+    controllerStateSent_ = true;
+}
+
+void ServerSession::setGroup(bool playing, const std::string& groupName) {
+    groupPlaying_ = playing;
+    groupName_ = groupName.substr(0, 64);
+    if (phase_ == Active) sendGroupUpdate();
+}
+
+void ServerSession::sendGroupUpdate() {
+    if (groupSent_ && groupSentPlaying_ == groupPlaying_ && groupSentName_ == groupName_) return;
+    Json p = Json::object();
+    p.set("playback_state", Json::string(groupPlaying_ ? "playing" : "stopped"));
+    p.set("group_id", Json::string(cfg_.groupId));
+    p.set("group_name", Json::string(groupName_));
+    sendJson(message("group/update", p).dump());
+    groupSent_ = true;
+    groupSentPlaying_ = groupPlaying_;
+    groupSentName_ = groupName_;
 }
 
 void ServerSession::tick() {
@@ -381,15 +474,6 @@ void ServerSession::endStream() {
     streaming_ = false;
     outstanding_.clear();
     sendJson(message("stream/end", p).dump());
-}
-
-void ServerSession::sendGroupUpdate(bool playing, const std::string& groupId, const std::string& groupName) {
-    if (phase_ != Active) return;
-    Json p = Json::object();
-    p.set("playback_state", Json::string(playing ? "playing" : "stopped"));
-    p.set("group_id", Json::string(groupId));
-    p.set("group_name", Json::string(groupName));
-    sendJson(message("group/update", p).dump());
 }
 
 void ServerSession::sendVolume(int percent) {

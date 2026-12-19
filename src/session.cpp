@@ -245,7 +245,15 @@ void Session::handleJson(const uint8_t* body, size_t len) {
     if (t == "stream/end") return onStreamEnd(*payload);
     if (t == "server/command") return onCommand(*payload);
     if (t == "noise/handshake") return close("a re-handshake is not supported");  // pairing is not implemented
-    // group/update, server/state, server/command and unknown types are ignored
+    if (t == "server/state" || t == "group/update") {
+        for (Slot& slot : roles_) {
+            if (!slot.chosen) continue;
+            if (t == "server/state") slot.role->onServerState(*payload);
+            else slot.role->onGroupUpdate(*payload);
+        }
+        return;
+    }
+    // server/command, and unknown types are ignored here (server/command is read by the roles that have commands)
 }
 
 void Session::onServerHello(const Json& payload) {

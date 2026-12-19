@@ -1,12 +1,12 @@
 # esp-sendspin-core
 
-*An ESP core library for Sendspin.* The client side of the Sendspin protocol for small devices, in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise), WebSocket, JSON, the clock of the server, and
+*An ESP core library for Sendspin.* The client side of the Sendspin protocol for small devices (and, on the branch `feat/server-role`, the server side of a connection to a player), in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise), WebSocket, JSON, the clock of the server, and
 the client session with the roles of a device. It is used by the ESP32 firmware of the sister projects:
 
 - [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
 - [esp-speaker](https://github.com/tobexyz/esp-speaker): the player (speaker) role.
 
-> **Status.** The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
+> **Status.** On `feat/server-role`: the Noise initiator and `ServerSession` (the server's end of one connection to a player: the handshake, the hello, the activation, the clock, the stream, the commands), tested against the client session. The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
 
 ## License
 

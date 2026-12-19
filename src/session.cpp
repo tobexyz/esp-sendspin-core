@@ -346,8 +346,10 @@ void Session::sendState() {
 /// Whether a role is addressed by the {@code roles} filter of a stream message (no filter: every role).
 bool Session::chosen(const Json& rolesFilter, const Role* role) const {
     if (!rolesFilter.isArray()) return true;
+    // the specification names the roles without their version ("player", "visualizer"); the full identifier is accepted as well
+    std::string key = keyOf(role->id());
     for (size_t i = 0; i < rolesFilter.size(); i++) {
-        if (rolesFilter.at(i).isString() && rolesFilter.at(i).asString() == role->id()) return true;
+        if (rolesFilter.at(i).isString() && (rolesFilter.at(i).asString() == key || rolesFilter.at(i).asString() == role->id())) return true;
     }
     return false;
 }

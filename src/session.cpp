@@ -141,6 +141,10 @@ void Session::handleText(const uint8_t* data, size_t len) {
     if (type == nullptr || !type->isString() || payload == nullptr || !payload->isObject()) return close("not a message");
     if (phase_ == WaitServerInit) {
         if (len > kMaxInit) return close("server/init too big");
+        if (type->asString() == "server/error") {  // the server cannot accept client/init: the reason is for the log and the status page
+            const Json* reason = payload->get("reason");
+            return close(("the server refused: " + (reason != nullptr && reason->isString() ? reason->asString().substr(0, 32) : std::string("unknown"))).c_str());
+        }
         if (type->asString() != "server/init") return close("server/init expected");
         const Json* version = payload->get("version");
         const Json* id = payload->get("server_id");

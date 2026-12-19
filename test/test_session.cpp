@@ -419,3 +419,13 @@ TEST(session_ignores_unknown_messages_and_other_roles) {
     r.send(8, std::vector<uint8_t>(100, 0));  // artwork
     CHECK(!r.session->closed());
 }
+
+TEST(session_shows_the_reason_when_the_server_refuses_client_init) {
+    Rig r;
+    r.session->start();
+    r.wire.texts.clear();
+    std::string error = "{\"type\":\"server/error\",\"payload\":{\"reason\":\"unsupported_suite\"}}";
+    r.session->onMessage(true, (const uint8_t*)error.data(), error.size());
+    CHECK(r.session->closed());
+    CHECK_EQ(r.session->closeReason(), std::string("the server refused: unsupported_suite"));
+}

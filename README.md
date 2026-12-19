@@ -6,7 +6,9 @@ the client session with the roles of a device. It is used by the ESP32 firmware 
 - [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
 - [esp-speaker](https://github.com/tobexyz/esp-speaker): the player (speaker) role.
 
-> **Status.** On `feat/server-role`: the Noise initiator and `ServerSession` (the server's end of one connection to a player: the handshake, the hello, the activation, the clock, the stream, the commands), tested against the client session. The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
+> **Status.** On `feat/pairing` (on top of `feat/server-role`): **pairing** (the Pairing PSK method with the pairing token, long-term PSK records, the re-handshake, `server/unpair`, unpaired access with operator approval on the server side), both cipher suites (ChaChaPoly and AES-GCM, tested against the `noiseprotocol` package in both roles) and `server/error` for init failures. Code pairing (CPace) is not there yet; spec: `.claude/specs/2026-12-19-pairing/`.
+>
+> On `feat/server-role`: the Noise initiator and `ServerSession` (the server's end of one connection to a player: the handshake, the hello, the activation, the clock, the stream, the commands), tested against the client session. The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
 
 ## License
 

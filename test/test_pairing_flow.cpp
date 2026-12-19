@@ -47,6 +47,7 @@ TEST(pairing_a_token_known_before_the_connection_pairs_at_once) {
     CHECK(p.server->paired() && p.client->paired());
     CHECK(p.client->roleActive());
     CHECK(p.creds.map[p.clientId()].hasLongTerm);
+    CHECK_EQ(p.clientRecords.find(p.serverId())->name, std::string("Test server"));  // the operator's list can name the server
     CHECK(!p.creds.map[p.clientId()].hasPairingPsk);  // the token is used up on the server: the pairing PSK is not its credential any more
 }
 

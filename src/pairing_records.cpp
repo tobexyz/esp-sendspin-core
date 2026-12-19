@@ -29,11 +29,12 @@ const PairingRecord* PairingRecords::findByPskId(const std::string& id) const {
     return nullptr;
 }
 
-void PairingRecords::put(const std::string& peerId, const uint8_t psk[32], const std::vector<std::string>& pinned) {
+void PairingRecords::put(const std::string& peerId, const uint8_t psk[32], const std::vector<std::string>& pinned, const std::string& name) {
     PairingRecord* existing = findMutable(peerId);
     if (existing != nullptr) {
         memcpy(existing->psk, psk, 32);
         existing->lastUse = ++tick_;
+        existing->name = name.substr(0, 32);
         return;
     }
     while (records_.size() >= capacity_) {
@@ -51,6 +52,7 @@ void PairingRecords::put(const std::string& peerId, const uint8_t psk[32], const
     r.peerId = peerId;
     memcpy(r.psk, psk, 32);
     r.lastUse = ++tick_;
+    r.name = name.substr(0, 32);
     records_.push_back(r);
 }
 
@@ -83,6 +85,10 @@ std::string PairingRecords::serialise() const {
         out += base64UrlEncode(r.psk, 32);
         out += ' ';
         out += std::to_string(r.lastUse);
+        if (!r.name.empty()) {
+            out += ' ';
+            out += base64UrlEncode((const uint8_t*)r.name.data(), r.name.size());
+        }
         out += '\n';
     }
     return out;
@@ -104,11 +110,20 @@ bool PairingRecords::parse(const std::string& text) {
         if (!base64UrlDecode(line.substr(0, 43), key) || key.size() != 32) return false;
         if (!base64UrlDecode(line.substr(a + 1, 43), psk) || psk.size() != 32) return false;
         std::string use = line.substr(b + 1);
+        std::string name;
+        size_t c = use.find(' ');
+        if (c != std::string::npos) {
+            std::vector<uint8_t> raw;
+            if (!base64UrlDecode(use.substr(c + 1), raw) || raw.size() > 32) return false;
+            name.assign((const char*)raw.data(), raw.size());
+            use = use.substr(0, c);
+        }
         if (use.empty() || use.size() > 10 || use.find_first_not_of("0123456789") != std::string::npos) return false;
         PairingRecord r;
         r.peerId = line.substr(0, 43);
         memcpy(r.psk, psk.data(), 32);
         r.lastUse = (uint32_t)strtoul(use.c_str(), nullptr, 10);
+        r.name = name;
         bool dup = false;
         for (const PairingRecord& p : parsed) dup = dup || p.peerId == r.peerId;
         if (!dup) parsed.push_back(r);

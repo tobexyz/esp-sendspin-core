@@ -168,3 +168,22 @@ TEST(records_parse_rejects_garbage_and_keeps_nothing) {
     CHECK(!r.parse(id(1) + " short 1\n"));
     CHECK_EQ(r.size(), (size_t)0);
 }
+
+TEST(records_keep_the_name_of_the_peer_across_serialise_and_parse) {
+    sp::PairingRecords r(5);
+    uint8_t psk[32];
+    fillSeq(psk, 32, 3);
+    r.put(id(1), psk, {}, "Living room server");
+    r.put(id(2), psk, {});
+    sp::PairingRecords back(5);
+    CHECK(back.parse(r.serialise()));
+    CHECK_EQ(back.find(id(1))->name, std::string("Living room server"));
+    CHECK_EQ(back.find(id(2))->name, std::string(""));
+    // a record of the first format (no name) is still read
+    sp::PairingRecords old(5);
+    CHECK(old.parse(id(1) + " " + sp::base64UrlEncode(psk, 32) + " 4\n"));
+    CHECK_EQ(old.size(), (size_t)1);
+    // a name longer than 32 bytes is cut
+    r.put(id(3), psk, {}, std::string(50, 'x'));
+    CHECK_EQ(r.find(id(3))->name.size(), (size_t)32);
+}

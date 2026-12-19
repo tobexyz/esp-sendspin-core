@@ -459,7 +459,7 @@ void Session::onPairFinalize() {
     if (!pairPending_ || cfg_.records == nullptr) return close("unexpected server/pair-finalize");
     // both sides keep the record now; a server that is already known gets its record replaced
     std::vector<std::string> pinned;
-    cfg_.records->put(serverId_, pendingPsk_, pinned);
+    cfg_.records->put(serverId_, pendingPsk_, pinned, serverName_);
     pairPending_ = false;
     memset(pendingPsk_, 0, 32);
     pairingResult_ = "paired";

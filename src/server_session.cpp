@@ -17,7 +17,6 @@ const size_t kMaxInit = 1024;
 const size_t kMaxJson = 16384;
 const int64_t kHandshakeLimit = 30000000;     // 30 s for the opening exchange and the hello
 const int64_t kIdleLimit = 20000000;          // 20 s without a word of the client (its clock asks every 3 s)
-const char kSuite[] = "25519_ChaChaPoly_SHA256";
 const int64_t kPairWaitLimit = 30000000;      // 30 s for the client's pair-init and pair-finalize
 const int64_t kUnpairGrace = 5000000;         // 5 s for the client to say goodbye after server/unpair
 const size_t kMaxRoles = 16;
@@ -127,18 +126,28 @@ void ServerSession::onMessage(bool text, const uint8_t* data, size_t len) {
     handleTransport(data, len);
 }
 
+/// An init failure that the cleartext client/init alone shows: server/error with the reason, then the connection closes.
+void ServerSession::initFailure(const char* reason) {
+    Json p = Json::object();
+    p.set("reason", Json::string(reason));
+    hooks_.sendText(message("server/error", p).dump());
+    close(reason == std::string("unsupported_version") ? "unsupported version" : reason == std::string("unsupported_suite") ? "unsupported suite" : "malformed client/init");
+}
+
 void ServerSession::handleText(const uint8_t* data, size_t len) {
     if (len > kMaxInit * 4) return close("handshake message too big");
     Json j;
-    if (!Json::parse((const char*)data, len, j)) return close("handshake message is not JSON");
-    const Json* type = j.get("type");
-    const Json* payload = j.get("payload");
-    if (type == nullptr || !type->isString() || payload == nullptr || !payload->isObject()) return close("not a message");
+    bool parsed = Json::parse((const char*)data, len, j) && j.isObject();
+    const Json* type = parsed ? j.get("type") : nullptr;
+    const Json* payload = parsed ? j.get("payload") : nullptr;
     if (phase_ == WaitClientInit) {
-        if (len > kMaxInit) return close("client/init too big");
+        // not JSON, not a message, or too long for a client/init: a malformed init; another message type first is a silent failure
+        if (!parsed || type == nullptr || !type->isString()) return initFailure("malformed");
         if (type->asString() != "client/init") return close("client/init expected");
+        if (len > kMaxInit || payload == nullptr || !payload->isObject()) return initFailure("malformed");
         return handleClientInit(*payload, data, len);
     }
+    if (!parsed || type == nullptr || !type->isString() || payload == nullptr || !payload->isObject()) return close("not a message");
     if (type->asString() != "noise/handshake") return close("noise/handshake expected");
     handleNoise(*payload);
 }
@@ -147,10 +156,14 @@ void ServerSession::handleClientInit(const Json& payload, const uint8_t* data, s
     const Json* version = payload.get("version");
     const Json* id = payload.get("client_id");
     const Json* suite = payload.get("suite");
-    if (version == nullptr || !version->isInt() || version->asInt() != 1) return close("unsupported version");
-    if (suite != nullptr && (!suite->isString() || suite->asString() != kSuite)) return close("unsupported suite");
+    // an integer version other than 1 is unsupported whatever else the message holds; then the suite, then the remaining fields
+    if (version != nullptr && version->isInt() && version->asInt() != 1) return initFailure("unsupported_version");
+    if (version == nullptr || !version->isInt()) return initFailure("malformed");
+    if (suite == nullptr || !suite->isString()) return initFailure("malformed");
+    // both suites are served (the specification: servers MUST support both)
+    if (!suiteFromName(suite->asString(), suite_)) return initFailure("unsupported_suite");
     std::vector<uint8_t> key;
-    if (id == nullptr || !id->isString() || !base64UrlDecode(id->asString(), key) || key.size() != 32) return close("bad client_id");
+    if (id == nullptr || !id->isString() || !base64UrlDecode(id->asString(), key) || key.size() != 32) return initFailure("malformed");
     memcpy(clientStatic_, key.data(), 32);
     client_.clientId = id->asString();
     clientInit_.assign((const char*)data, len);
@@ -181,7 +194,7 @@ void ServerSession::handleClientInit(const Json& payload, const uint8_t* data, s
         psk_ = PskKind::Sentinel;
     }
     std::string prologue = clientInit_ + serverInit_;
-    noise_.reset(new NoiseInitiator((const uint8_t*)prologue.data(), prologue.size(), cfg_.staticPrivate, cfg_.staticPublic, clientStatic_));
+    noise_.reset(new NoiseInitiator((const uint8_t*)prologue.data(), prologue.size(), cfg_.staticPrivate, cfg_.staticPublic, clientStatic_, suite_));
     uint8_t eph[32];
     hooks_.randomBytes(eph, 32);
     Json p1 = Json::object();
@@ -421,7 +434,7 @@ bool ServerSession::unpair() {
 
 /// Message 1 of a re-handshake goes out under the current keys; the prologue is the hash of the handshake that made them.
 bool ServerSession::startRehandshake(const uint8_t psk[32], PskKind kind) {
-    reNoise_.reset(new NoiseInitiator(transport_.handshakeHash(), 32, cfg_.staticPrivate, cfg_.staticPublic, clientStatic_));
+    reNoise_.reset(new NoiseInitiator(transport_.handshakeHash(), 32, cfg_.staticPrivate, cfg_.staticPublic, clientStatic_, suite_));
     memcpy(rePsk_, psk, 32);
     reKind_ = kind;
     uint8_t eph[32];

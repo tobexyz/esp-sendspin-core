@@ -220,3 +220,27 @@ TEST(pairing_the_pairing_psk_survives_while_other_servers_pair) {
     CHECK_EQ(p.clientRecords.size(), (size_t)5);
     CHECK(p.clientRecords.find(p.serverId()) != nullptr);
 }
+
+TEST(pairing_works_on_the_aesgcm_suite_too_including_the_rehandshake_and_the_stream) {
+    Pair p(false, true);
+    p.clientCfg.suite = sp::Suite::AesGcm;
+    p.rebuild();
+    p.storeToken();
+    CHECK(p.connect());
+    CHECK(p.server->paired() && p.client->paired());
+    sp::OfferedFormat f{"pcm", sp::PcmFormat{48000, 2, 16}};
+    CHECK(p.server->startStream(f));
+    std::vector<uint8_t> audio(960 * 4, 0x33);
+    CHECK(p.server->sendChunk(p.serverWire.now + 500000, audio.data(), audio.size()));
+    p.pump();
+    CHECK_EQ(p.sink.chunks.size(), (size_t)1);
+}
+
+TEST(pairing_a_client_with_an_unknown_suite_is_refused_by_the_server) {
+    Pair p(true, true);
+    p.server->start();
+    std::string init = "{\"type\":\"client/init\",\"payload\":{\"client_id\":\"" + p.clientId() + "\",\"version\":1,\"suite\":\"25519_Other_SHA256\"}}";
+    p.server->onMessage(true, (const uint8_t*)init.data(), init.size());
+    CHECK(p.server->closed());
+    CHECK_EQ(p.server->closeReason(), std::string("unsupported suite"));
+}

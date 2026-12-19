@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "sp_base64.h"
+#include "aes_gcm.h"
 #include "chachapoly.h"
 #include "curve25519.h"
 #include "hash.h"
@@ -10,7 +11,37 @@
 namespace sp {
 
 namespace {
-const char kProtocolName[] = "Noise_KKpsk2_25519_ChaChaPoly_SHA256";
+const char kProtocolNameChaCha[] = "Noise_KKpsk2_25519_ChaChaPoly_SHA256";
+const char kProtocolNameAes[] = "Noise_KKpsk2_25519_AESGCM_SHA256";
+
+/// The AEAD of the suite with the Noise nonce: ChaChaPoly takes 4 zero bytes and the counter little endian, AESGCM 4 zero bytes and the counter big endian.
+void aeadEncrypt(Suite suite, const uint8_t key[32], uint64_t counter, const uint8_t* ad, size_t adLen, const uint8_t* plain, size_t len, uint8_t* out) {
+    if (suite == Suite::ChaChaPoly) return chachaPolyEncrypt(key, counter, ad, adLen, plain, len, out);
+    uint8_t nonce[12] = {0};
+    for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(counter >> (56 - 8 * i));
+    aesGcmEncrypt(key, nonce, ad, adLen, plain, len, out);
+}
+
+bool aeadDecrypt(Suite suite, const uint8_t key[32], uint64_t counter, const uint8_t* ad, size_t adLen, const uint8_t* in, size_t len, uint8_t* out) {
+    if (suite == Suite::ChaChaPoly) return chachaPolyDecrypt(key, counter, ad, adLen, in, len, out);
+    uint8_t nonce[12] = {0};
+    for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(counter >> (56 - 8 * i));
+    return aesGcmDecrypt(key, nonce, ad, adLen, in, len, out);
+}
+}  // namespace
+
+const char* suiteName(Suite suite) { return suite == Suite::AesGcm ? "25519_AESGCM_SHA256" : "25519_ChaChaPoly_SHA256"; }
+
+bool suiteFromName(const std::string& name, Suite& suite) {
+    if (name == "25519_ChaChaPoly_SHA256") {
+        suite = Suite::ChaChaPoly;
+        return true;
+    }
+    if (name == "25519_AESGCM_SHA256") {
+        suite = Suite::AesGcm;
+        return true;
+    }
+    return false;
 }
 
 void sentinelPsk(uint8_t out[32]) {
@@ -30,7 +61,8 @@ std::string pskId(const uint8_t psk[32]) {
 
 // ------------------------------------------------------------------ transport
 
-void NoiseTransport::set(const uint8_t sendKey[32], const uint8_t recvKey[32], const uint8_t handshakeHash[32]) {
+void NoiseTransport::set(const uint8_t sendKey[32], const uint8_t recvKey[32], const uint8_t handshakeHash[32], Suite suite) {
+    suite_ = suite;
     memcpy(sendKey_, sendKey, 32);
     memcpy(recvKey_, recvKey, 32);
     memcpy(hash_, handshakeHash, 32);
@@ -41,7 +73,7 @@ void NoiseTransport::set(const uint8_t sendKey[32], const uint8_t recvKey[32], c
 std::vector<uint8_t> NoiseTransport::encrypt(const uint8_t* plain, size_t len) {
     if (!ready_ || len > kMaxNoiseMessage - kTagLength) return {};
     std::vector<uint8_t> out(len + kTagLength);
-    chachaPolyEncrypt(sendKey_, sendN_++, nullptr, 0, plain, len, out.data());
+    aeadEncrypt(suite_, sendKey_, sendN_++, nullptr, 0, plain, len, out.data());
     return out;
 }
 
@@ -49,7 +81,7 @@ bool NoiseTransport::decrypt(const uint8_t* cipher, size_t len, std::vector<uint
     plain.clear();
     if (!ready_ || len < kTagLength || len > kMaxNoiseMessage) return false;
     plain.resize(len - kTagLength);
-    if (!chachaPolyDecrypt(recvKey_, recvN_++, nullptr, 0, cipher, len - kTagLength, plain.data())) {
+    if (!aeadDecrypt(suite_, recvKey_, recvN_++, nullptr, 0, cipher, len - kTagLength, plain.data())) {
         plain.clear();
         return false;
     }
@@ -66,12 +98,13 @@ void NoiseTransport::wipe() {
 // ------------------------------------------------------------------ the state of both sides
 
 void NoiseHandshakeState::start(const uint8_t* prologue, size_t prologueLen, const uint8_t initiatorStatic[32], const uint8_t responderStatic[32]) {
-    size_t nameLen = sizeof(kProtocolName) - 1;
+    const char* name = suite_ == Suite::AesGcm ? kProtocolNameAes : kProtocolNameChaCha;
+    size_t nameLen = strlen(name);
     if (nameLen <= 32) {
         memset(h_, 0, 32);
-        memcpy(h_, kProtocolName, nameLen);
+        memcpy(h_, name, nameLen);
     } else {
-        sha256((const uint8_t*)kProtocolName, nameLen, h_);
+        sha256((const uint8_t*)name, nameLen, h_);
     }
     memcpy(ck_, h_, 32);
     mixHash(prologue, prologueLen);
@@ -110,7 +143,7 @@ bool NoiseHandshakeState::encryptAndHash(const uint8_t* plain, size_t len, std::
         out.assign(plain, plain + len);
     } else {
         out.resize(len + kTagLength);
-        chachaPolyEncrypt(k_, n_++, h_, 32, plain, len, out.data());
+        aeadEncrypt(suite_, k_, n_++, h_, 32, plain, len, out.data());
     }
     mixHash(out.data(), out.size());
     return true;
@@ -122,7 +155,7 @@ bool NoiseHandshakeState::decryptAndHash(const uint8_t* cipher, size_t len, std:
     } else {
         if (len < kTagLength) return false;
         std::vector<uint8_t> tmp(len - kTagLength);
-        if (!chachaPolyDecrypt(k_, n_++, h_, 32, cipher, len - kTagLength, tmp.data())) return false;
+        if (!aeadDecrypt(suite_, k_, n_++, h_, 32, cipher, len - kTagLength, tmp.data())) return false;
         plain.assign((const char*)tmp.data(), tmp.size());
     }
     mixHash(cipher, len);
@@ -141,8 +174,8 @@ void NoiseHandshakeState::wipeState() {
 // ------------------------------------------------------------------ the responder
 
 NoiseResponder::NoiseResponder(const uint8_t* prologue, size_t prologueLen, const uint8_t staticPrivate[32], const uint8_t staticPublic[32],
-                               const uint8_t remoteStatic[32])
-    : read1_(false) {
+                               const uint8_t remoteStatic[32], Suite suite)
+    : NoiseHandshakeState(suite), read1_(false) {
     memcpy(s_, staticPrivate, 32);
     memcpy(sPub_, staticPublic, 32);
     memcpy(rs_, remoteStatic, 32);
@@ -188,7 +221,7 @@ void NoiseResponder::split(NoiseTransport& transport) {
     uint8_t k1[32], k2[32];
     splitKeys(k1, k2);
     // the initiator sends with k1 and receives with k2; this is the responder
-    transport.set(k2, k1, h_);
+    transport.set(k2, k1, h_, suite_);
     memset(k1, 0, 32);
     memset(k2, 0, 32);
     wipeState();
@@ -197,8 +230,8 @@ void NoiseResponder::split(NoiseTransport& transport) {
 // ------------------------------------------------------------------ the initiator
 
 NoiseInitiator::NoiseInitiator(const uint8_t* prologue, size_t prologueLen, const uint8_t staticPrivate[32], const uint8_t staticPublic[32],
-                               const uint8_t remoteStatic[32])
-    : wrote1_(false), done_(false) {
+                               const uint8_t remoteStatic[32], Suite suite)
+    : NoiseHandshakeState(suite), wrote1_(false), done_(false) {
     memcpy(s_, staticPrivate, 32);
     memcpy(sPub_, staticPublic, 32);
     memcpy(rs_, remoteStatic, 32);
@@ -245,7 +278,7 @@ bool NoiseInitiator::readMessage2(const uint8_t* msg, size_t len, const uint8_t 
 void NoiseInitiator::split(NoiseTransport& transport) {
     uint8_t k1[32], k2[32];
     splitKeys(k1, k2);
-    transport.set(k1, k2, h_);  // the initiator sends with k1 and receives with k2
+    transport.set(k1, k2, h_, suite_);  // the initiator sends with k1 and receives with k2
     memset(k1, 0, 32);
     memset(k2, 0, 32);
     memset(e_, 0, 32);

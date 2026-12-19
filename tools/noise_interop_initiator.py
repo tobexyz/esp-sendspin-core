@@ -9,7 +9,8 @@ from noise.connection import NoiseConnection, Keypair
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
-NAME = b'Noise_KKpsk2_25519_ChaChaPoly_SHA256'
+SUITE = os.environ.get('NOISE_SUITE', 'chacha')
+NAME = b'Noise_KKpsk2_25519_AESGCM_SHA256' if SUITE == 'aes' else b'Noise_KKpsk2_25519_ChaChaPoly_SHA256'
 
 
 def keypair():

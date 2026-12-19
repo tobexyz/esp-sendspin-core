@@ -214,6 +214,7 @@ public:
 private:
     void close(const char* reason);
     void handleText(const uint8_t* data, size_t len);
+    void initFailure(const char* reason);
     void handleClientInit(const Json& payload, const uint8_t* data, size_t len);
     void handleNoise(const Json& payload);
     void handleTransport(const uint8_t* data, size_t len);
@@ -255,6 +256,7 @@ private:
     std::unique_ptr<NoiseInitiator> noise_;
     NoiseTransport transport_;
     ClientCredentials creds_;
+    Suite suite_ = Suite::ChaChaPoly;  // the suite the client chose in client/init
     PskKind psk_ = PskKind::Sentinel;
     uint8_t psk_bytes_[32];
     Hold hold_ = Hold::None;

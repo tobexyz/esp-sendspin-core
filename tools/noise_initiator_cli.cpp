@@ -10,6 +10,9 @@
 #include <sstream>
 
 #include "curve25519.h"
+#include <cstdlib>
+#include <cstring>
+
 #include "noise.h"
 
 static std::vector<uint8_t> unhex(const std::string& s) {
@@ -29,6 +32,9 @@ static std::string hex(const uint8_t* d, size_t n) {
 }
 
 int main() {
+    // the cipher suite: ChaChaPoly, or AESGCM with NOISE_SUITE=aes
+    const char* suiteEnv = getenv("NOISE_SUITE");
+    sp::Suite suite = suiteEnv != nullptr && strcmp(suiteEnv, "aes") == 0 ? sp::Suite::AesGcm : sp::Suite::ChaChaPoly;
     std::unique_ptr<sp::NoiseInitiator> noise;
     sp::NoiseTransport transport;
     std::string line;
@@ -42,7 +48,7 @@ int main() {
             auto prologue = unhex(p), priv = unhex(s), client = unhex(c);
             uint8_t pub[32];
             sp::x25519Base(pub, priv.data());
-            noise.reset(new sp::NoiseInitiator(prologue.data(), prologue.size(), priv.data(), pub, client.data()));
+            noise.reset(new sp::NoiseInitiator(prologue.data(), prologue.size(), priv.data(), pub, client.data(), suite));
             printf("PUB %s\n", hex(pub, 32).c_str());
         } else if (cmd == "MSG1") {
             std::string e, pl;

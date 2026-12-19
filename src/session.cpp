@@ -19,7 +19,6 @@ const int kBurstSize = 8;
 const int64_t kPairAttemptLimit = 120000000;  // the attempt timeout of a pairing (recommended by the specification)
 const int64_t kBurstTimeout = 2000000;
 const int64_t kBurstInterval = 3000000;
-const char kSuite[] = "25519_ChaChaPoly_SHA256";
 
 /// The key of a role in the payloads ("player" for "player@v1").
 std::string keyOf(const char* id) {
@@ -92,7 +91,7 @@ void Session::start() {
     Json p = Json::object();
     p.set("client_id", Json::string(base64UrlEncode(cfg_.staticPublic, 32)));
     p.set("version", Json::integer(1));
-    p.set("suite", Json::string(kSuite));
+    p.set("suite", Json::string(suiteName(cfg_.suite)));
     clientInit_ = message("client/init", p).dump();
     phase_ = WaitServerInit;
     hooks_.sendText(clientInit_);
@@ -200,7 +199,7 @@ bool Session::choosePsk(const std::string& id, const std::string& category, bool
 /// Reads message 1 and writes message 2; the transport keys come out in {@code next}.
 bool Session::answerHandshake(const uint8_t* prologue, size_t prologueLen, const std::vector<uint8_t>& m1, bool initial, std::vector<uint8_t>& m2,
                               NoiseTransport& next, PskKind& kind) {
-    NoiseResponder responder(prologue, prologueLen, cfg_.staticPrivate, cfg_.staticPublic, serverStatic_);
+    NoiseResponder responder(prologue, prologueLen, cfg_.staticPrivate, cfg_.staticPublic, serverStatic_, cfg_.suite);
     std::string payload1;
     if (!responder.readMessage1(m1.data(), m1.size(), payload1)) return false;
     Json p1;

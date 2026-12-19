@@ -27,6 +27,8 @@ struct SessionConfig {
     bool hasPairingPsk = false;
     /// The long-term PSKs of the servers this client is paired with (not owned; null: no pairing records, every session is keyed by the Sentinel PSK).
     PairingRecords* records = nullptr;
+    /// The cipher suite this client announces in client/init. A client needs only one; ChaChaPoly suits devices without AES hardware.
+    Suite suite = Suite::ChaChaPoly;
 };
 
 /// The PSK that keys a session (see the Pre-Shared Key section of the specification).

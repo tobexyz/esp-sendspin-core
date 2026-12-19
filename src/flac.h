@@ -22,6 +22,10 @@ public:
         int maxBlockSize = 0;
     };
 
+    /// By default only 16 bit streams are taken (what a Sendspin player outputs). With the conversion on, 8 to 24 bit streams are taken as well and come out as
+    /// 16 bit (a deeper sample is rounded, a shallower one shifted up). Call before {@link #init}.
+    void setConvertDepth(bool on) { convertDepth_ = on; }
+
     /// Reads the codec header. @return false with {@link #error()} if it is damaged or the stream is not one this decoder takes
     bool init(const uint8_t* header, size_t len);
     bool ready() const { return ready_; }
@@ -41,6 +45,7 @@ private:
         return false;
     }
 
+    bool convertDepth_ = false;
     bool ready_ = false;
     Info info_;
     std::string error_;

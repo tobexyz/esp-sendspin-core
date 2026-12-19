@@ -126,6 +126,14 @@ bool skipCodedNumber(Bits& b) {
 
 int32_t clamp16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
 
+/// A sample of {@code bits} bits as 16 bit: a deeper one is rounded (and clamped), a shallower one is shifted up.
+int32_t to16(int32_t v, int bits) {
+    if (bits == 16) return clamp16(v);
+    if (bits < 16) return clamp16(v * (1 << (16 - bits)));
+    int shift = bits - 16;
+    return clamp16((v + (1 << (shift - 1))) >> shift);
+}
+
 }  // namespace
 
 bool FlacDecoder::init(const uint8_t* h, size_t len) {
@@ -143,7 +151,9 @@ bool FlacDecoder::init(const uint8_t* h, size_t len) {
     i.channels = (int)b.read(3) + 1;
     i.bitsPerSample = (int)b.read(5) + 1;
     if (i.sampleRate == 0) return fail("sample rate 0");
-    if (i.bitsPerSample != 16) return fail("only 16 bit FLAC is taken");
+    if (convertDepth_ ? (i.bitsPerSample < 8 || i.bitsPerSample > 24) : i.bitsPerSample != 16) {
+        return fail(convertDepth_ ? "only 8 to 24 bit FLAC is taken" : "only 16 bit FLAC is taken");
+    }
     if (i.channels > 2) return fail("only one or two channels are taken");
     if (i.minBlockSize < 16 || i.maxBlockSize < i.minBlockSize) return fail("block sizes of the stream are not valid");
     if (i.maxBlockSize > kMaxBlockSize) return fail("the blocks of the stream are larger than 8192");
@@ -210,10 +220,14 @@ bool FlacDecoder::decodeFrame(const uint8_t* data, size_t len, size_t& used, std
     int bps;
     switch (sizeCode) {
         case 0: bps = info_.bitsPerSample; break;
+        case 1: bps = 8; break;
+        case 2: bps = 12; break;
         case 4: bps = 16; break;
-        default: return fail("the sample size is not 16 bit");
+        case 5: bps = 20; break;
+        case 6: bps = 24; break;
+        default: return fail("the sample size is not one this decoder takes");
     }
-    if (bps != 16) return fail("the sample size is not 16 bit");
+    if (convertDepth_ ? bps != info_.bitsPerSample : bps != 16) return fail(convertDepth_ ? "the sample size changed in the stream" : "the sample size is not 16 bit");
     int channels;
     if (assign <= 7) channels = (int)assign + 1;
     else if (assign <= 10) channels = 2;
@@ -337,11 +351,11 @@ bool FlacDecoder::decodeFrame(const uint8_t* data, size_t len, size_t& used, std
     int16_t* o = out.data() + base;
     if (channels == 2) {
         for (int i = 0; i < blockSize; i++) {
-            o[2 * i] = (int16_t)clamp16(l[i]);
-            o[2 * i + 1] = (int16_t)clamp16(r[i]);
+            o[2 * i] = (int16_t)to16(l[i], bps);
+            o[2 * i + 1] = (int16_t)to16(r[i], bps);
         }
     } else {
-        for (int i = 0; i < blockSize; i++) o[i] = (int16_t)clamp16(l[i]);
+        for (int i = 0; i < blockSize; i++) o[i] = (int16_t)to16(l[i], bps);
     }
     used = crcPos + 2;
     frames = blockSize;

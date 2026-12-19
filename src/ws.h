@@ -30,12 +30,24 @@ constexpr uint8_t kOpPong = 0xA;
 /// An unmasked frame, as a server sends it.
 std::vector<uint8_t> wsFrame(uint8_t opcode, const uint8_t* payload, size_t len);
 
-/// Reads the frames of a client (masked, as the RFC requires) and assembles the messages.
+/// A masked frame, as a client sends it (RFC 6455: every frame of a client is masked). @param mask 4 random bytes
+std::vector<uint8_t> wsFrameMasked(uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]);
+
+// ---- the client side of the opening handshake (the Sendspin server dials the player in the mode the protocol recommends)
+
+/// The Sec-WebSocket-Key: 16 random bytes in standard base64 (24 characters).
+std::string wsClientKey(const uint8_t random16[16]);
+/// The request that opens the WebSocket (no Origin header: that is for browsers, and a player's endpoint refuses it).
+std::string wsClientRequest(const std::string& host, int port, const std::string& path, const std::string& key);
+/// Whether the response (its head up to the blank line) is "101 Switching Protocols" with the Sec-WebSocket-Accept value that belongs to {@code key}.
+bool wsClientCheck(const std::string& response, const std::string& key);
+
+/// Reads the frames of the other side and assembles the messages: those of a client (masked, as the RFC requires), or with {@code expectMasked} false those of a server (unmasked).
 class WsReader {
 public:
     enum Event { None, Message, Ping, Pong, Close, Error };
 
-    explicit WsReader(size_t maxMessage) : max_(maxMessage), msgOpcode_(0), inMessage_(false), failed_(false) {}
+    explicit WsReader(size_t maxMessage, bool expectMasked = true) : max_(maxMessage), expectMasked_(expectMasked), msgOpcode_(0), inMessage_(false), failed_(false) {}
 
     void feed(const uint8_t* data, size_t len);
     /// The next event, None if more bytes are needed. After Error nothing more is read.
@@ -53,6 +65,7 @@ private:
 
     std::vector<uint8_t> in_;
     size_t max_;
+    bool expectMasked_;
     std::vector<uint8_t> message_;
     std::vector<uint8_t> payload_;
     uint8_t msgOpcode_;

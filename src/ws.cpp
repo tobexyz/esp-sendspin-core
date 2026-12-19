@@ -115,6 +115,52 @@ std::vector<uint8_t> wsFrame(uint8_t opcode, const uint8_t* payload, size_t len)
     return out;
 }
 
+std::vector<uint8_t> wsFrameMasked(uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]) {
+    std::vector<uint8_t> out;
+    out.reserve(len + 14);
+    out.push_back(0x80 | opcode);
+    if (len < 126) {
+        out.push_back((uint8_t)(0x80 | len));
+    } else if (len <= 0xFFFF) {
+        out.push_back(0x80 | 126);
+        out.push_back((uint8_t)(len >> 8));
+        out.push_back((uint8_t)len);
+    } else {
+        out.push_back(0x80 | 127);
+        for (int i = 7; i >= 0; i--) out.push_back((uint8_t)((uint64_t)len >> (8 * i)));
+    }
+    out.insert(out.end(), mask, mask + 4);
+    for (size_t i = 0; i < len; i++) out.push_back(payload[i] ^ mask[i & 3]);
+    return out;
+}
+
+std::string wsClientKey(const uint8_t random16[16]) { return base64Encode(random16, 16); }
+
+std::string wsClientRequest(const std::string& host, int port, const std::string& path, const std::string& key) {
+    return "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
+           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+}
+
+bool wsClientCheck(const std::string& response, const std::string& key) {
+    size_t lineEnd = response.find("\r\n");
+    if (lineEnd == std::string::npos || response.compare(0, 9, "HTTP/1.1 ") != 0 || response.compare(9, 3, "101") != 0) return false;
+    std::map<std::string, std::string> headers;
+    size_t pos = lineEnd + 2;
+    int lines = 0;
+    while (pos < response.size()) {
+        size_t end = response.find("\r\n", pos);
+        if (end == std::string::npos) return false;
+        if (end == pos) break;
+        if (++lines > 64) return false;
+        std::string line = response.substr(pos, end - pos);
+        size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0) return false;
+        headers[lower(line.substr(0, colon))] = trim(line.substr(colon + 1));
+        pos = end + 2;
+    }
+    return lower(headers["upgrade"]) == "websocket" && hasToken(headers["connection"], "upgrade") && headers["sec-websocket-accept"] == wsAcceptKey(key);
+}
+
 void WsReader::feed(const uint8_t* data, size_t len) {
     if (!failed_) in_.insert(in_.end(), data, data + len);
 }
@@ -134,7 +180,8 @@ WsReader::Event WsReader::next() {
         bool fin = (b0 & 0x80) != 0;
         uint8_t opcode = b0 & 0x0F;
         if (b0 & 0x70) return fail("reserved bits set");
-        if (!(b1 & 0x80)) return fail("unmasked frame from a client");
+        bool masked = (b1 & 0x80) != 0;
+        if (masked != expectMasked_) return fail(expectMasked_ ? "unmasked frame from a client" : "masked frame from a server");
         uint64_t len = b1 & 0x7F;
         size_t head = 2;
         if (len == 126) {
@@ -152,11 +199,16 @@ WsReader::Event WsReader::next() {
         bool control = opcode >= 0x8;
         if (control && (!fin || len > 125)) return fail("bad control frame");
         if (len > max_) return fail("message too big");
-        if (in_.size() < head + 4 + len) return None;
-        const uint8_t* mask = &in_[head];
+        size_t maskBytes = masked ? 4 : 0;
+        if (in_.size() < head + maskBytes + len) return None;
         std::vector<uint8_t> body(len);
-        for (uint64_t i = 0; i < len; i++) body[i] = in_[head + 4 + i] ^ mask[i & 3];
-        in_.erase(in_.begin(), in_.begin() + head + 4 + len);
+        if (masked) {
+            const uint8_t* mask = &in_[head];
+            for (uint64_t i = 0; i < len; i++) body[i] = in_[head + 4 + i] ^ mask[i & 3];
+        } else {
+            for (uint64_t i = 0; i < len; i++) body[i] = in_[head + i];
+        }
+        in_.erase(in_.begin(), in_.begin() + head + maskBytes + len);
 
         if (control) {
             if (opcode == kOpPing) {

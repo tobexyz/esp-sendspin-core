@@ -16,6 +16,7 @@ const size_t kMaxFragmented = 16384;
 const int64_t kHandshakeLimit = 30000000;     // 30 s for the opening exchange
 const int64_t kIdleLimit = 20000000;          // 20 s without a word from the server (the clock answers every 3 s)
 const int kBurstSize = 8;
+const int64_t kPairAttemptLimit = 120000000;  // the attempt timeout of a pairing (recommended by the specification)
 const int64_t kBurstTimeout = 2000000;
 const int64_t kBurstInterval = 3000000;
 const char kSuite[] = "25519_ChaChaPoly_SHA256";
@@ -38,6 +39,13 @@ Session::Session(const SessionConfig& config, SessionHooks& hooks)
     : cfg_(config),
       hooks_(hooks),
       phase_(Idle),
+      psk_(PskKind::Sentinel),
+      rehandshaking_(false),
+      stateDirty_(false),
+      pairingIndex_(0),
+      pairPending_(false),
+      pairStartedAt_(0),
+      haveActiveRoles_(false),
       roleActive_(false),
       playback_(false),
       stateSent_(false),
@@ -51,6 +59,7 @@ Session::Session(const SessionConfig& config, SessionHooks& hooks)
       burstSentAt_(0),
       burstNextAt_(0) {
     memset(serverStatic_, 0, sizeof(serverStatic_));
+    memset(pendingPsk_, 0, sizeof(pendingPsk_));
 }
 
 void Session::close(const char* reason) {
@@ -66,6 +75,8 @@ void Session::close(const char* reason) {
     }
     transport_.wipe();
     noise_.reset();
+    pairPending_ = false;
+    memset(pendingPsk_, 0, sizeof(pendingPsk_));
 }
 
 void Session::onDisconnected() { close("disconnected"); }
@@ -99,7 +110,16 @@ void Session::sendMessage(int id, const uint8_t* body, size_t len) {
     hooks_.sendBinary(ct.data(), ct.size());
 }
 
-void Session::sendJson(const std::string& json) { sendMessage(kJsonId, (const uint8_t*)json.data(), json.size()); }
+void Session::sendJson(const std::string& json) {
+    if (rehandshaking_) return;  // between the first message of a re-handshake and the next activation only the handshake goes out
+    sendMessage(kJsonId, (const uint8_t*)json.data(), json.size());
+}
+
+void Session::goodbye(const char* reason) {
+    Json g = Json::object();
+    g.set("reason", Json::string(reason));
+    sendProtocol(message("client/goodbye", g).dump());
+}
 
 void Session::onMessage(bool text, const uint8_t* data, size_t len) {
     if (phase_ == Closed || phase_ == Idle) return;
@@ -140,31 +160,66 @@ void Session::handleText(const uint8_t* data, size_t len) {
     std::vector<uint8_t> m1;
     if (d == nullptr || !d->isString() || !base64UrlDecode(d->asString(), m1)) return close("bad noise data");
     std::string prologue = clientInit_ + serverInit_;
-    NoiseResponder responder((const uint8_t*)prologue.data(), prologue.size(), cfg_.staticPrivate, cfg_.staticPublic, serverStatic_);
-    std::string payload1;
-    if (!responder.readMessage1(m1.data(), m1.size(), payload1)) return close("handshake failed");
-    Json p1;
-    if (!Json::parse(payload1, p1)) return close("bad message 1 payload");
-    const Json* pskId = p1.get("psk_id");
-    const Json* cat = p1.get("psk_category");
-    if (pskId == nullptr || !pskId->isString() || pskId->asString().size() != 43 || cat == nullptr || !cat->isString()) {
-        return close("bad message 1 payload");
-    }
-    const std::string& c = cat->asString();
-    if (c != "sn" && c != "pr" && c != "lt") return close("bad message 1 payload");
-    // This client holds no pairing: whatever PSK the server names, the Sentinel answers (the server then learns of a credential mismatch).
-    uint8_t psk[32], eph[32];
-    sentinelPsk(psk);
-    hooks_.randomBytes(eph, 32);
     std::vector<uint8_t> m2;
-    static const uint8_t empty[2] = {'{', '}'};
-    if (!responder.writeMessage2(empty, 2, psk, eph, m2)) return close("handshake failed");
-    memset(eph, 0, 32);
+    NoiseTransport next;
+    PskKind kind;
+    if (!answerHandshake((const uint8_t*)prologue.data(), prologue.size(), m1, true, m2, next, kind)) return close("handshake failed");
     Json out = Json::object();
     out.set("data", Json::string(base64UrlEncode(m2.data(), m2.size())));
     hooks_.sendText(message("noise/handshake", out).dump());
-    responder.split(transport_);
+    transport_ = next;
+    psk_ = kind;
+    pairingIndex_ = 0;
+    if (kind == PskKind::LongTerm && cfg_.records != nullptr) cfg_.records->touch(serverId_);
     phase_ = WaitServerHello;
+}
+
+/// Picks the PSK the server's message 1 names (see Pre-Shared Key). A miss in the initial handshake falls back to the Sentinel PSK (Sentinel Fallback), in a re-handshake it fails.
+bool Session::choosePsk(const std::string& id, const std::string& category, bool initial, uint8_t psk[32], PskKind& kind) {
+    if (category == "lt" && cfg_.records != nullptr) {
+        const PairingRecord* r = cfg_.records->findByPskId(id);
+        if (r != nullptr) {
+            if (r->peerId != serverId_) return false;  // the PSK belongs to another server: the handshake fails
+            memcpy(psk, r->psk, 32);
+            kind = PskKind::LongTerm;
+            return true;
+        }
+    } else if (category == "pr" && cfg_.hasPairingPsk && pskId(cfg_.pairingPsk) == id) {
+        memcpy(psk, cfg_.pairingPsk, 32);
+        kind = PskKind::Pairing;
+        return true;
+    }
+    sentinelPsk(psk);
+    bool namesSentinel = category == "sn" && id == pskId(psk);
+    if (!initial && !namesSentinel) return false;  // a miss in a re-handshake fails
+    sentinelPsk(psk);
+    kind = PskKind::Sentinel;
+    return true;
+}
+
+/// Reads message 1 and writes message 2; the transport keys come out in {@code next}.
+bool Session::answerHandshake(const uint8_t* prologue, size_t prologueLen, const std::vector<uint8_t>& m1, bool initial, std::vector<uint8_t>& m2,
+                              NoiseTransport& next, PskKind& kind) {
+    NoiseResponder responder(prologue, prologueLen, cfg_.staticPrivate, cfg_.staticPublic, serverStatic_);
+    std::string payload1;
+    if (!responder.readMessage1(m1.data(), m1.size(), payload1)) return false;
+    Json p1;
+    if (!Json::parse(payload1, p1)) return false;
+    const Json* id = p1.get("psk_id");
+    const Json* cat = p1.get("psk_category");
+    if (id == nullptr || !id->isString() || id->asString().size() != 43 || cat == nullptr || !cat->isString()) return false;
+    const std::string& c = cat->asString();
+    if (c != "sn" && c != "pr" && c != "lt") return false;
+    uint8_t psk[32], eph[32];
+    if (!choosePsk(id->asString(), c, initial, psk, kind)) return false;
+    hooks_.randomBytes(eph, 32);
+    static const uint8_t empty[2] = {'{', '}'};
+    bool ok = responder.writeMessage2(empty, 2, psk, eph, m2);
+    memset(eph, 0, 32);
+    memset(psk, 0, 32);
+    if (!ok) return false;
+    responder.split(next);
+    return true;
 }
 
 void Session::handleTransport(const uint8_t* data, size_t len) {
@@ -244,7 +299,17 @@ void Session::handleJson(const uint8_t* body, size_t len) {
     if (t == "stream/clear") return onStreamClear(*payload);
     if (t == "stream/end") return onStreamEnd(*payload);
     if (t == "server/command") return onCommand(*payload);
-    if (t == "noise/handshake") return close("a re-handshake is not supported");  // pairing is not implemented
+    if (t == "noise/handshake") return onRehandshake(*payload);
+    if (t == "server/pair-finalize") return onPairFinalize();
+    if (t == "server/unpair") return onUnpair();
+    if (t == "pair/abort") {
+        if (pairPending_) {
+            pairPending_ = false;
+            memset(pendingPsk_, 0, 32);
+            pairingResult_ = "aborted";
+        }
+        return;
+    }
     if (t == "server/state" || t == "group/update") {
         for (Slot& slot : roles_) {
             if (!slot.chosen) continue;
@@ -266,7 +331,11 @@ void Session::onServerHello(const Json& payload) {
     for (const Slot& slot : roles_) roles.push(Json::string(slot.role->id()));
     hello.set("supported_roles", roles);
     Json methods = Json::object();
-    methods.set("pairing_psk", Json::object());
+    Json psk = Json::object();
+    Json where = Json::array();
+    where.push(Json::string("device"));
+    psk.set("locations", where);
+    methods.set("pairing_psk", psk);
     hello.set("supported_pair_methods", methods);
     Json unpaired = Json::object();
     unpaired.set("enabled", Json::boolean(cfg_.allowUnpaired));
@@ -283,50 +352,76 @@ void Session::onServerHello(const Json& payload) {
 void Session::onActivate(const Json& payload) {
     const Json* acts = payload.get("activities");
     if (acts == nullptr || !acts->isArray() || acts->size() > 16) return close("bad activities");
-    bool playback = false, pairing = false;
+    bool playback = false, pairing = false, unknown = false;
     for (size_t i = 0; i < acts->size(); i++) {
         if (!acts->at(i).isString()) return close("bad activities");
         const std::string& a = acts->at(i).asString();
         if (a == "playback") playback = true;
         else if (a == "pairing") pairing = true;
-        else {
-            Json g = Json::object();
-            g.set("reason", Json::string("unauthorized"));
-            sendJson(message("client/goodbye", g).dump());
-            return close("unauthorized");
-        }
+        else unknown = true;
     }
-    const Json* activeRoles = payload.get("active_roles");  // without it all the roles this client offered stay
+    const Json* activeRoles = payload.get("active_roles");
+    bool rolesListed = false;
     if (activeRoles != nullptr) {
         if (!activeRoles->isArray() || activeRoles->size() > 16) return close("bad active_roles");
         for (size_t i = 0; i < activeRoles->size(); i++) {
             if (!activeRoles->at(i).isString()) return close("bad active_roles");
         }
+        rolesListed = activeRoles->size() > 0;
     }
-    if (pairing) {
-        Json a = Json::object();
-        a.set("reason", Json::string("method_not_supported"));
-        sendJson(message("pair/abort", a).dump());
-        return;  // pairing is not implemented
+    // an activation ends an attempt that was not finalised and a re-handshake
+    if (pairPending_) {
+        pairPending_ = false;
+        memset(pendingPsk_, 0, 32);
     }
-    if (playback && !cfg_.allowUnpaired) {
-        Json g = Json::object();
-        g.set("reason", Json::string("pairing_required"));
-        sendJson(message("client/goodbye", g).dump());
+    bool wasRehandshake = rehandshaking_;
+    rehandshaking_ = false;
+    bool unpaired = psk_ != PskKind::LongTerm;
+
+    // the activation is admissible or it is rejected by the first rule that applies
+    if (!unknown && !(pairing && !unpaired) && unpaired && !cfg_.allowUnpaired && (playback || rolesListed)) {
+        goodbye("pairing_required");
         return close("pairing required");
     }
-    roleActive_ = false;
-    playback_ = playback;
-    for (Slot& slot : roles_) {
-        bool listed = activeRoles == nullptr;
+    if (unknown || (pairing && !unpaired)) {
+        goodbye("unauthorized");
+        return close("unauthorized");
+    }
+    std::string method;
+    if (pairing) {
+        const Json* p = payload.get("pairing");
+        const Json* m = p != nullptr && p->isObject() ? p->get("method") : nullptr;
+        if (m != nullptr && m->isString()) method = m->asString();
+        bool ok = method == "pairing_psk" && psk_ == PskKind::Pairing && cfg_.hasPairingPsk && cfg_.records != nullptr;
+        if (!ok) {
+            Json a = Json::object();
+            a.set("reason", Json::string("method_not_supported"));
+            sendJson(message("pair/abort", a).dump());
+            return;  // the connection stays open
+        }
+        pairingIndex_++;
+    }
+    // active_roles: required on the first activation (omitted: empty), kept when a later one omits it
+    if (activeRoles != nullptr || !haveActiveRoles_) {
+        activeRoleIds_.clear();
         if (activeRoles != nullptr) {
-            for (size_t i = 0; i < activeRoles->size(); i++) {
-                if (activeRoles->at(i).asString() == slot.role->id()) listed = true;
+            for (size_t i = 0; i < activeRoles->size(); i++) activeRoleIds_.push_back(activeRoles->at(i).asString());
+        }
+        haveActiveRoles_ = true;
+    }
+    bool capable = !unpaired || cfg_.allowUnpaired;  // the connection may carry roles
+    roleActive_ = false;
+    playback_ = playback && capable;
+    for (Slot& slot : roles_) {
+        bool listed = false;
+        if (capable) {
+            for (const std::string& id : activeRoleIds_) {
+                if (id == slot.role->id()) listed = true;
             }
         }
         slot.chosen = listed;
         roleActive_ = roleActive_ || listed;
-        bool data = listed && playback;
+        bool data = listed && playback_;
         if (data != slot.dataActive) {
             slot.dataActive = data;
             slot.role->onActive(data);
@@ -337,12 +432,78 @@ void Session::onActivate(const Json& payload) {
         sendState();
         stateSent_ = true;
         burstNextAt_ = 0;  // the first clock burst may start at once
+    } else if (wasRehandshake && stateDirty_) {
+        sendState();
     }
+    stateDirty_ = false;
     if (!roleActive_) stateSent_ = false;
+    if (pairing) startPairingPsk(pairingIndex_);
+}
+
+/// The Pairing PSK flow, client side: pair-init and pair-finalize go out together (the specification: without waiting for the server).
+void Session::startPairingPsk(uint32_t index) {
+    hooks_.randomBytes(pendingPsk_, 32);
+    uint8_t sn[32];
+    sentinelPsk(sn);
+    if (memcmp(pendingPsk_, sn, 32) == 0 || memcmp(pendingPsk_, cfg_.pairingPsk, 32) == 0) return close("bad random");
+    pairPending_ = true;
+    pairStartedAt_ = hooks_.nowMicros();
+    Json init = Json::object();
+    init.set("pairing_index", Json::integer((int64_t)index));
+    sendJson(message("client/pair-init", init).dump());
+    Json fin = Json::object();
+    fin.set("long_term_psk", Json::string(base64UrlEncode(pendingPsk_, 32)));
+    sendJson(message("client/pair-finalize", fin).dump());
+}
+
+void Session::onPairFinalize() {
+    if (!pairPending_ || cfg_.records == nullptr) return close("unexpected server/pair-finalize");
+    // both sides keep the record now; a server that is already known gets its record replaced
+    std::vector<std::string> pinned;
+    cfg_.records->put(serverId_, pendingPsk_, pinned);
+    pairPending_ = false;
+    memset(pendingPsk_, 0, 32);
+    pairingResult_ = "paired";
+    hooks_.recordsChanged();
+}
+
+void Session::onUnpair() {
+    if (psk_ != PskKind::LongTerm || cfg_.records == nullptr) return;  // an unpaired session ignores it
+    cfg_.records->remove(serverId_);
+    pairingResult_ = "unpaired";
+    hooks_.recordsChanged();
+    goodbye("unpaired");
+    close("unpaired by the server");
+}
+
+/// The server re-runs the handshake inside the connection (to the PSK of a new pairing, or to rotate the keys). Message 2 goes out under the old keys, everything after under the new ones.
+void Session::onRehandshake(const Json& payload) {
+    if (phase_ < WaitActivation) return close("a re-handshake before the hello");
+    const Json* d = payload.get("data");
+    std::vector<uint8_t> m1;
+    if (d == nullptr || !d->isString() || !base64UrlDecode(d->asString(), m1)) return close("bad noise data");
+    std::vector<uint8_t> m2;
+    NoiseTransport next;
+    PskKind kind;
+    if (!answerHandshake(transport_.handshakeHash(), 32, m1, false, m2, next, kind)) return close("re-handshake failed");
+    Json out = Json::object();
+    out.set("data", Json::string(base64UrlEncode(m2.data(), m2.size())));
+    sendProtocol(message("noise/handshake", out).dump());  // still under the old keys
+    transport_ = next;
+    psk_ = kind;
+    pairingIndex_ = 0;
+    pairPending_ = false;
+    memset(pendingPsk_, 0, 32);
+    rehandshaking_ = true;
+    if (kind == PskKind::LongTerm && cfg_.records != nullptr) cfg_.records->touch(serverId_);
 }
 
 void Session::sendState() {
     if (phase_ == Closed || phase_ < WaitActivation) return;
+    if (rehandshaking_) {
+        stateDirty_ = true;
+        return;
+    }
     Json p = Json::object();
     p.set("available", Json::boolean(true));
     for (const Slot& slot : roles_) {
@@ -423,7 +584,7 @@ void Session::onServerTime(const Json& payload) {
 }
 
 void Session::serveClock() {
-    if (phase_ != Active || !roleActive_ || !stateSent_) return;
+    if (phase_ != Active || !roleActive_ || !stateSent_ || rehandshaking_) return;
     int64_t now = hooks_.nowMicros();
     if (burstSent_ > 0 && now - burstSentAt_ > kBurstTimeout) {
         clock_.endBurst();  // no answer in time: the burst ends with what it has
@@ -446,6 +607,14 @@ void Session::tick() {
     if (phase_ < WaitActivation && now - startedAt_ > kHandshakeLimit) return close("handshake timeout");
     if (phase_ == WaitActivation && now - startedAt_ > 2 * kHandshakeLimit) return close("not activated in time");
     if (phase_ == Active && roleActive_ && now - lastRx_ > kIdleLimit) return close("no traffic");  // the clock answers every 3 s
+    if (pairPending_ && now - pairStartedAt_ > kPairAttemptLimit) {
+        pairPending_ = false;
+        memset(pendingPsk_, 0, 32);
+        pairingResult_ = "timeout";
+        Json a = Json::object();
+        a.set("reason", Json::string("attempt_timeout"));
+        sendJson(message("pair/abort", a).dump());
+    }
     serveClock();
     for (Slot& slot : roles_) slot.role->tick(now);
 }

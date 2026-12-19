@@ -18,6 +18,8 @@ const size_t kMaxJson = 16384;
 const int64_t kHandshakeLimit = 30000000;     // 30 s for the opening exchange and the hello
 const int64_t kIdleLimit = 20000000;          // 20 s without a word of the client (its clock asks every 3 s)
 const char kSuite[] = "25519_ChaChaPoly_SHA256";
+const int64_t kPairWaitLimit = 30000000;      // 30 s for the client's pair-init and pair-finalize
+const int64_t kUnpairGrace = 5000000;         // 5 s for the client to say goodbye after server/unpair
 const size_t kMaxRoles = 16;
 const size_t kMaxFormats = 32;
 
@@ -71,6 +73,8 @@ ServerSession::ServerSession(const ServerSessionConfig& config, SessionHooks& ho
       streaming_(false) {
     groupName_ = config.groupName;
     memset(clientStatic_, 0, sizeof(clientStatic_));
+    memset(psk_bytes_, 0, sizeof(psk_bytes_));
+    memset(rePsk_, 0, sizeof(rePsk_));
 }
 
 void ServerSession::start() {
@@ -86,6 +90,9 @@ void ServerSession::close(const char* reason) {
     outstanding_.clear();
     transport_.wipe();
     noise_.reset();
+    reNoise_.reset();
+    memset(psk_bytes_, 0, sizeof(psk_bytes_));
+    memset(rePsk_, 0, sizeof(rePsk_));
     if (listener_ != nullptr) listener_->onClosed(closeReason_);
 }
 
@@ -103,7 +110,10 @@ void ServerSession::sendMessage(int id, const uint8_t* body, size_t len) {
     hooks_.sendBinary(ct.data(), ct.size());
 }
 
-void ServerSession::sendJson(const std::string& json) { sendMessage(kJsonId, (const uint8_t*)json.data(), json.size()); }
+void ServerSession::sendJson(const std::string& json) {
+    if (reNoise_) return;  // between message 1 of a re-handshake and the next activation only the handshake goes out
+    sendMessage(kJsonId, (const uint8_t*)json.data(), json.size());
+}
 
 void ServerSession::onMessage(bool text, const uint8_t* data, size_t len) {
     if (phase_ == Closed || phase_ == Idle) return;
@@ -151,15 +161,32 @@ void ServerSession::handleClientInit(const Json& payload, const uint8_t* data, s
     serverInit_ = message("server/init", init).dump();
     hooks_.sendText(serverInit_);
 
-    // message 1 of the handshake: this server as the initiator; the PSK is the Sentinel (no pairing), the category says so
+    // the credentials of this client decide which PSK message 1 names: a token the operator entered (pairing), a pairing record (long-term), else the Sentinel
+    if (cfg_.credentials != nullptr) {
+        creds_ = cfg_.credentials->lookup(client_.clientId);
+    } else {
+        creds_.approved = true;
+    }
+    const char* category = "sn";
+    if (creds_.hasPairingPsk) {
+        memcpy(psk_bytes_, creds_.pairingPsk, 32);
+        psk_ = PskKind::Pairing;
+        category = "pr";
+    } else if (creds_.hasLongTerm) {
+        memcpy(psk_bytes_, creds_.longTerm, 32);
+        psk_ = PskKind::LongTerm;
+        category = "lt";
+    } else {
+        sentinelPsk(psk_bytes_);
+        psk_ = PskKind::Sentinel;
+    }
     std::string prologue = clientInit_ + serverInit_;
     noise_.reset(new NoiseInitiator((const uint8_t*)prologue.data(), prologue.size(), cfg_.staticPrivate, cfg_.staticPublic, clientStatic_));
-    uint8_t psk[32], eph[32];
-    sentinelPsk(psk);
+    uint8_t eph[32];
     hooks_.randomBytes(eph, 32);
     Json p1 = Json::object();
-    p1.set("psk_id", Json::string(pskId(psk)));
-    p1.set("psk_category", Json::string("sn"));
+    p1.set("psk_id", Json::string(pskId(psk_bytes_)));
+    p1.set("psk_category", Json::string(category));
     std::string payload1 = p1.dump();
     std::vector<uint8_t> m1;
     if (!noise_->writeMessage1((const uint8_t*)payload1.data(), payload1.size(), eph, m1)) return close("handshake failed");
@@ -174,14 +201,27 @@ void ServerSession::handleNoise(const Json& payload) {
     const Json* d = payload.get("data");
     std::vector<uint8_t> m2;
     if (d == nullptr || !d->isString() || !base64UrlDecode(d->asString(), m2) || noise_ == nullptr) return close("bad noise data");
-    uint8_t psk[32];
-    sentinelPsk(psk);
     std::string payload2;
-    if (!noise_->readMessage2(m2.data(), m2.size(), psk, payload2)) return close("handshake failed");
+    NoiseInitiator backup(*noise_);
+    bool ok = noise_->readMessage2(m2.data(), m2.size(), psk_bytes_, payload2);
+    if (!ok && psk_ != PskKind::Sentinel) {
+        // the client could not use the credential the server named and answered under the Sentinel PSK: an authenticated credential-mismatch signal
+        uint8_t sn[32];
+        sentinelPsk(sn);
+        *noise_ = backup;
+        ok = noise_->readMessage2(m2.data(), m2.size(), sn, payload2);
+        if (ok) {
+            mismatch_ = true;
+            psk_ = PskKind::Sentinel;
+            memcpy(psk_bytes_, sn, 32);
+        }
+    }
+    if (!ok) return close("handshake failed");
     Json p2;
     if (!Json::parse(payload2, p2) || !p2.isObject()) return close("bad message 2 payload");
     noise_->split(transport_);
     noise_.reset();
+    pairingIndex_ = 0;
     phase_ = WaitClientHello;
     Json hello = Json::object();
     hello.set("name", Json::string(cfg_.name));
@@ -207,11 +247,16 @@ void ServerSession::handleJson(const uint8_t* body, size_t len) {
     if (type == nullptr || !type->isString() || payload == nullptr || !payload->isObject()) return close("not a message");
     const std::string& t = type->asString();
     if (t == "client/hello") return onClientHello(*payload);
-    if (phase_ != Active) return close("client/hello expected");
+    if (phase_ != Active && phase_ != Held) return close("client/hello expected");
+    if (t == "noise/handshake") return onNoiseInside(*payload);
+    if (reNoise_) return;  // old-key messages that crossed message 1 of a re-handshake are not processed
+    if (t == "client/pair-init") return onPairInit(*payload);
+    if (t == "client/pair-finalize") return onPairFinalize(*payload);
+    if (t == "pair/abort") return onPairAbort(*payload);
+    if (t == "client/goodbye") return onClientGoodbye(*payload);
     if (t == "client/state") return onClientState(*payload);
     if (t == "client/time") return onClientTime(*payload);
     if (t == "client/command") return onClientCommand(*payload);
-    if (t == "client/goodbye") return close("the client said goodbye");
     // client/command (the controller role), pair/... and unknown types are ignored
 }
 
@@ -227,6 +272,8 @@ void ServerSession::onClientHello(const Json& payload) {
     const Json* unpaired = payload.get("unpaired_access");
     const Json* enabled = unpaired != nullptr && unpaired->isObject() ? unpaired->get("enabled") : nullptr;
     client_.unpairedAccess = enabled != nullptr && enabled->isBool() && enabled->asBool();
+    const Json* methods = payload.get("supported_pair_methods");
+    client_.offersPairingPsk = methods != nullptr && methods->isObject() && methods->get("pairing_psk") != nullptr && methods->get("pairing_psk")->isObject();
     const Json* info = payload.get("device_info");
     if (info != nullptr && info->isObject()) {
         client_.productName = str(info->get("product_name"), 64);
@@ -259,28 +306,224 @@ void ServerSession::onClientHello(const Json& payload) {
         const Json* capacity = support->get("buffer_capacity");
         if (capacity != nullptr && capacity->isInt() && capacity->asInt() > 0) client_.bufferCapacity = (uint32_t)capacity->asInt();
     }
-    if (!client_.unpairedAccess) return close("pairing required");  // pairing is not implemented in this server yet
     bool player = cfg_.servePlayer && client_.hasPlayer && !client_.formats.empty() && client_.bufferCapacity > 0;
     bool controller = cfg_.serveController && client_.hasController;
     if (!player && !controller) return close("no role to serve");
     if (!player) client_.hasPlayer = false;  // not served: streams are not started on this connection
+    servesPlayer_ = player;
+    servesController_ = controller;
+    activated_ = false;
+    if (mismatch_) return holdConnection(Hold::CredentialMismatch);
+    if (psk_ == PskKind::Pairing) {
+        if (!client_.offersPairingPsk) return holdConnection(Hold::PairingFailed);
+        return startPairingActivation();
+    }
+    if (psk_ == PskKind::Sentinel) {
+        // unpaired: the client must admit it and the operator must have approved this client
+        if (!client_.unpairedAccess) return holdConnection(Hold::PairingRequired);
+        if (!creds_.approved) return holdConnection(Hold::ApprovalRequired);
+    }
+    activateRoles();
+}
 
+/// Activates the roles this connection serves: server/activate with the playback activity, then the group and the state of the controller role.
+void ServerSession::activateRoles() {
     Json activate = Json::object();
     Json activities = Json::array();
     activities.push(Json::string("playback"));
     activate.set("activities", activities);
     Json active = Json::array();
-    if (player) active.push(Json::string("player@v1"));
-    if (controller) active.push(Json::string("controller@v1"));
+    if (servesPlayer_) active.push(Json::string("player@v1"));
+    if (servesController_) active.push(Json::string("controller@v1"));
     activate.set("active_roles", active);
     activated_ = true;
-    controllerActive_ = controller;
+    controllerActive_ = servesController_;
+    hold_ = Hold::None;
+    pairState_ = PairState::None;
     phase_ = Active;
+    groupSent_ = false;
+    controllerStateSent_ = false;
     sendJson(message("server/activate", activate).dump());
     // the group first, then the state of the controller role (the specification wants both promptly after the activation)
     sendGroupUpdate();
     if (controllerActive_) sendControllerState();
     if (listener_ != nullptr) listener_->onReady();
+}
+
+/// An activation with no activity and no roles: the connection waits for the operator (approval or a pairing).
+void ServerSession::holdConnection(Hold reason) {
+    Json activate = Json::object();
+    activate.set("activities", Json::array());
+    activate.set("active_roles", Json::array());
+    hold_ = reason;
+    pairState_ = PairState::None;
+    activated_ = false;
+    controllerActive_ = false;
+    phase_ = Held;
+    sendJson(message("server/activate", activate).dump());
+    if (listener_ != nullptr) listener_->onHeld(reason);
+}
+
+/// The pairing activation under the pairing PSK (the Pairing PSK Flow).
+void ServerSession::startPairingActivation() {
+    Json activate = Json::object();
+    Json activities = Json::array();
+    activities.push(Json::string("pairing"));
+    activate.set("activities", activities);
+    activate.set("active_roles", Json::array());
+    Json pairing = Json::object();
+    pairing.set("method", Json::string("pairing_psk"));
+    activate.set("pairing", pairing);
+    hold_ = Hold::None;
+    phase_ = Held;
+    pairingIndex_++;
+    pairState_ = PairState::WaitInit;
+    pairWaitSince_ = hooks_.nowMicros();
+    sendJson(message("server/activate", activate).dump());
+}
+
+bool ServerSession::approve() {
+    if (phase_ != Held || hold_ != Hold::ApprovalRequired || !client_.unpairedAccess) return false;
+    creds_.approved = true;
+    activateRoles();
+    return true;
+}
+
+bool ServerSession::pairWithToken(const uint8_t clientKey[32], const uint8_t pairingPsk[32]) {
+    if (memcmp(clientKey, clientStatic_, 32) != 0) return false;  // the token is for another client
+    if (!client_.offersPairingPsk || reNoise_ || pairState_ != PairState::None) return false;
+    if (phase_ != Held && !(phase_ == Active && !streaming_)) return false;
+    if (phase_ == Active) {
+        activated_ = false;
+        controllerActive_ = false;
+        phase_ = Held;
+    }
+    hold_ = Hold::None;
+    bool same = psk_ == PskKind::Pairing && memcmp(psk_bytes_, pairingPsk, 32) == 0;
+    if (same) {
+        startPairingActivation();
+        return true;
+    }
+    pairState_ = PairState::Rehandshake;
+    reThenPairing_ = true;
+    return startRehandshake(pairingPsk, PskKind::Pairing);
+}
+
+bool ServerSession::unpair() {
+    if (psk_ != PskKind::LongTerm || unpairSent_ || (phase_ != Active && phase_ != Held) || reNoise_) return false;
+    if (streaming_) endStream();
+    sendJson(message("server/unpair", Json::object()).dump());
+    unpairSent_ = true;
+    unpairSentAt_ = hooks_.nowMicros();
+    if (listener_ != nullptr) listener_->onUnpaired(client_.clientId);
+    return true;
+}
+
+/// Message 1 of a re-handshake goes out under the current keys; the prologue is the hash of the handshake that made them.
+bool ServerSession::startRehandshake(const uint8_t psk[32], PskKind kind) {
+    reNoise_.reset(new NoiseInitiator(transport_.handshakeHash(), 32, cfg_.staticPrivate, cfg_.staticPublic, clientStatic_));
+    memcpy(rePsk_, psk, 32);
+    reKind_ = kind;
+    uint8_t eph[32];
+    hooks_.randomBytes(eph, 32);
+    Json p1 = Json::object();
+    p1.set("psk_id", Json::string(pskId(psk)));
+    p1.set("psk_category", Json::string(kind == PskKind::LongTerm ? "lt" : kind == PskKind::Pairing ? "pr" : "sn"));
+    std::string payload1 = p1.dump();
+    std::vector<uint8_t> m1;
+    if (!reNoise_->writeMessage1((const uint8_t*)payload1.data(), payload1.size(), eph, m1)) {
+        reNoise_.reset();
+        close("handshake failed");
+        return false;
+    }
+    memset(eph, 0, 32);
+    Json out = Json::object();
+    out.set("data", Json::string(base64UrlEncode(m1.data(), m1.size())));
+    std::string text = message("noise/handshake", out).dump();
+    sendMessage(kJsonId, (const uint8_t*)text.data(), text.size());  // not sendJson: that holds back while a re-handshake runs
+    return phase_ != Closed;
+}
+
+void ServerSession::onNoiseInside(const Json& payload) {
+    if (!reNoise_) return close("unexpected noise/handshake");
+    const Json* d = payload.get("data");
+    std::vector<uint8_t> m2;
+    if (d == nullptr || !d->isString() || !base64UrlDecode(d->asString(), m2)) return close("bad noise data");
+    std::string payload2;
+    if (!reNoise_->readMessage2(m2.data(), m2.size(), rePsk_, payload2)) return close("re-handshake failed");  // no Sentinel fallback here
+    Json p2;
+    if (!Json::parse(payload2, p2) || !p2.isObject()) return close("bad message 2 payload");
+    NoiseTransport next;
+    reNoise_->split(next);
+    reNoise_.reset();
+    transport_ = next;
+    psk_ = reKind_;
+    memcpy(psk_bytes_, rePsk_, 32);
+    memset(rePsk_, 0, 32);
+    pairingIndex_ = 0;
+    mismatch_ = false;
+    finishRehandshake();
+}
+
+void ServerSession::finishRehandshake() {
+    if (reThenPairing_) {
+        reThenPairing_ = false;
+        startPairingActivation();
+        return;
+    }
+    // after a pairing: the roles, under the long-term PSK
+    pairState_ = PairState::None;
+    creds_.hasLongTerm = true;
+    creds_.hasPairingPsk = false;
+    creds_.approved = false;
+    activateRoles();
+}
+
+void ServerSession::failPairing(const char* reason) {
+    pairState_ = PairState::None;
+    if (listener_ != nullptr) listener_->onPairingFailed(reason);
+    holdConnection(Hold::PairingFailed);
+}
+
+void ServerSession::onPairInit(const Json& payload) {
+    const Json* index = payload.get("pairing_index");
+    if (index == nullptr || !index->isInt()) return close("bad client/pair-init");
+    if (index->asInt() < (int64_t)pairingIndex_) return;  // left over from a pairing that was replaced
+    if (index->asInt() > (int64_t)pairingIndex_) return close("bad pairing index");
+    if (pairState_ != PairState::WaitInit) return close("client/pair-init out of sequence");
+    pairState_ = PairState::WaitFinalize;
+    pairWaitSince_ = hooks_.nowMicros();
+}
+
+void ServerSession::onPairFinalize(const Json& payload) {
+    if (pairState_ != PairState::WaitFinalize) {
+        if (pairState_ == PairState::None) return;  // after an abort or a cancelling activation: still in flight
+        return close("client/pair-finalize out of sequence");
+    }
+    const Json* v = payload.get("long_term_psk");
+    std::vector<uint8_t> psk;
+    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), psk) || psk.size() != 32) return close("bad long_term_psk");
+    uint8_t sn[32];
+    sentinelPsk(sn);
+    if (memcmp(psk.data(), sn, 32) == 0 || memcmp(psk.data(), psk_bytes_, 32) == 0) return close("protocol error: unusable long-term PSK");
+    if (listener_ != nullptr) listener_->onPaired(client_.clientId, psk.data());
+    sendJson(message("server/pair-finalize", Json::object()).dump());
+    pairState_ = PairState::Rehandshake;
+    reThenPairing_ = false;
+    startRehandshake(psk.data(), PskKind::LongTerm);
+    memset(psk.data(), 0, psk.size());
+}
+
+void ServerSession::onPairAbort(const Json& payload) {
+    if (pairState_ == PairState::None) return;
+    const Json* r = payload.get("reason");
+    failPairing(r != nullptr && r->isString() ? r->asString().substr(0, 40).c_str() : "aborted");
+}
+
+void ServerSession::onClientGoodbye(const Json& payload) {
+    const Json* r = payload.get("reason");
+    std::string reason = r != nullptr && r->isString() ? r->asString().substr(0, 40) : std::string();
+    close(("client goodbye: " + reason).c_str());
 }
 
 void ServerSession::onClientState(const Json& payload) {
@@ -393,11 +636,14 @@ void ServerSession::sendGroupUpdate() {
 void ServerSession::tick() {
     if (phase_ == Closed || phase_ == Idle) return;
     int64_t now = hooks_.nowMicros();
-    if (phase_ != Active && now - startedAt_ > kHandshakeLimit) return close("handshake timeout");
+    if (phase_ != Active && phase_ != Held && now - startedAt_ > kHandshakeLimit) return close("handshake timeout");
+    // a held connection carries no traffic of its own: the client's clock only runs for an active role
     if (phase_ == Active && now - lastRx_ > kIdleLimit) return close("no traffic");
+    if ((pairState_ == PairState::WaitInit || pairState_ == PairState::WaitFinalize) && now - pairWaitSince_ > kPairWaitLimit) failPairing("timeout");
+    if (unpairSent_ && now - unpairSentAt_ > kUnpairGrace) close("unpaired");
 }
 
-bool ServerSession::canStream() const { return phase_ == Active && client_.hasPlayer; }
+bool ServerSession::canStream() const { return phase_ == Active && client_.hasPlayer && !reNoise_; }
 
 bool ServerSession::startStream(const OfferedFormat& format, const std::vector<uint8_t>& codecHeader) {
     if (!canStream()) return false;

@@ -102,7 +102,9 @@ struct Wire : sp::SessionHooks {
     std::deque<std::vector<uint8_t>> binaries;
     int64_t now = 1000000;
     uint8_t counter = 1;
+    int recordsChangedCount = 0;
 
+    void recordsChanged() override { recordsChangedCount++; }
     void sendText(const std::string& t) override { texts.push_back(t); }
     void sendBinary(const uint8_t* d, size_t n) override { binaries.emplace_back(d, d + n); }
     int64_t nowMicros() override { return now; }
@@ -149,8 +151,18 @@ struct Rig {
         return j;
     }
 
-    /// Runs the opening exchange up to the encrypted channel. @param psk the PSK message 2 is expected under
-    bool handshake(const uint8_t* psk = nullptr) {
+    /// A new session with the current configuration (cfg), for tests that change it (records, pairing PSK).
+    void reconfigure(bool withVisualizer = true) {
+        session.reset(new sp::Session(cfg, wire));
+        if (withVisualizer) {
+            viz.reset(new sp::VisualizerRole(sp::VizRequest(), 24 * 1024));
+            session->addRole(viz.get());
+        }
+    }
+
+    /// Runs the opening exchange up to the encrypted channel. @param psk the PSK message 2 is expected under (null: the Sentinel)
+    /// @param named the PSK message 1 names with its id (null: the Sentinel), @param category its category
+    bool handshake(const uint8_t* psk = nullptr, const uint8_t* named = nullptr, const char* category = "sn") {
         session->start();
         if (wire.texts.empty()) return false;
         clientInit = wire.texts.front();
@@ -161,7 +173,7 @@ struct Rig {
         uint8_t eph[32];
         seqKey(eph, 9);
         sp::Json id = parse(clientInit);
-        std::string payload1 = "{\"psk_id\":\"" + sp::pskId(sentinel()) + "\",\"psk_category\":\"sn\"}";
+        std::string payload1 = "{\"psk_id\":\"" + sp::pskId(named ? named : sentinel()) + "\",\"psk_category\":\"" + category + "\"}";
         std::vector<uint8_t> m1 = initiator->writeMessage1(payload1, eph);
         std::string text = "{\"type\":\"noise/handshake\",\"payload\":{\"data\":\"" + sp::base64UrlEncode(m1.data(), m1.size()) + "\"}}";
         session->onMessage(true, (const uint8_t*)text.data(), text.size());

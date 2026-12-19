@@ -139,7 +139,7 @@ TEST(roles_the_activation_chooses_the_roles_and_a_role_that_is_not_chosen_hears_
     CHECK(b.has("binary 16 20"));
 }
 
-TEST(roles_without_an_active_roles_list_every_role_that_was_offered_is_active) {
+TEST(roles_a_first_activation_without_an_active_roles_list_has_none_and_a_later_one_keeps_the_list) {
     Rig r(true, false);
     FakeRole a("player@v1", 4, 4);
     r.session->addRole(&a);
@@ -147,6 +147,12 @@ TEST(roles_without_an_active_roles_list_every_role_that_was_offered_is_active) {
     hello(r);
     Json j;
     CHECK(r.receiveJson(j));
+    r.sendJson("server/activate", "{\"activities\":[\"playback\"]}");
+    CHECK(!a.active);  // the first activation that omits active_roles carries an empty list
+    r.sendJson("server/activate", "{\"activities\":[\"playback\"],\"active_roles\":[\"player@v1\"]}");
+    CHECK(a.active);
+    r.sendJson("server/activate", "{\"activities\":[]}");  // a later one that omits it keeps the list
+    CHECK(!a.active);                                          // (the data stops with the playback activity)
     r.sendJson("server/activate", "{\"activities\":[\"playback\"]}");
     CHECK(a.active);
 }

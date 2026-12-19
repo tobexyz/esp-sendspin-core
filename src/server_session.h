@@ -17,6 +17,25 @@
 
 namespace sp {
 
+/// What the server knows about a client when it connects (looked up by its client_id, read from client/init).
+struct ClientCredentials {
+    bool hasLongTerm = false;  // the pairing record of this client
+    uint8_t longTerm[32] = {0};
+    bool hasPairingPsk = false;  // the operator entered the pairing token of this client: the next connection pairs with it
+    uint8_t pairingPsk[32] = {0};
+    bool approved = false;  // the operator allows this client to be used without a pairing (unpaired access)
+};
+
+class CredentialProvider {
+public:
+    virtual ~CredentialProvider() {}
+    /// Called once per connection when client/init is read. @return the credentials (all false if the client is unknown)
+    virtual ClientCredentials lookup(const std::string& clientId) = 0;
+};
+
+/// Why the server holds a connection at empty activities.
+enum class Hold { None, PairingRequired, ApprovalRequired, CredentialMismatch, PairingFailed };
+
 struct ServerSessionConfig {
     std::string name = "Sendspin server";
     uint8_t staticPrivate[32] = {0};
@@ -27,6 +46,8 @@ struct ServerSessionConfig {
     /// The group this client is part of, as group/update tells it: 32 random bytes in base64url (43 characters) and a name of at most 64 bytes.
     std::string groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     std::string groupName = "Sendspin";
+    /// The pairing records and approvals (not owned). Null: every client is approved and the Sentinel PSK is used (no pairing).
+    CredentialProvider* credentials = nullptr;
 };
 
 /// A format of the player as the client listed it in client/hello.
@@ -44,6 +65,7 @@ struct ClientInfo {
     std::string softwareVersion;
     std::vector<std::string> roles;  // supported_roles, for example "player@v1"
     bool unpairedAccess = false;     // the client takes a server that it is not paired with
+    bool offersPairingPsk = false;   // supported_pair_methods has pairing_psk
     bool hasPlayer = false;
     bool hasController = false;
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
@@ -94,11 +116,21 @@ public:
     virtual void onClosed(const std::string& reason) {}
     /// A controller client sent a command that is in the supported commands and well formed (others are ignored, as the specification demands).
     virtual void onControllerCommand(const ControllerCommand& command) {}
+    /// A pairing finished: the owner persists the long-term PSK with the client id and drops the approval of the client (the session confirms to the client after this call).
+    virtual void onPaired(const std::string& clientId, const uint8_t longTermPsk[32]) {}
+    /// The server unpaired the client (unpair()): the owner removes the record.
+    virtual void onUnpaired(const std::string& clientId) {}
+    /// The connection is held at empty activities (see Hold): the operator has to approve the client or pair with it.
+    virtual void onHeld(Hold reason) {}
+    /// A pairing attempt ended without a pairing (the client aborted, timed out or a message was wrong).
+    virtual void onPairingFailed(const std::string& reason) {}
 };
 
 class ServerSession {
 public:
-    enum Phase { Idle, WaitClientInit, WaitNoise, WaitClientHello, Active, Closed };
+    enum Phase { Idle, WaitClientInit, WaitNoise, WaitClientHello, Held, Active, Closed };
+    /// How far a pairing the server drives is.
+    enum class PairState { None, Rehandshake, WaitInit, WaitFinalize };
 
     ServerSession(const ServerSessionConfig& config, SessionHooks& hooks);
 
@@ -119,6 +151,24 @@ public:
     const std::string& closeReason() const { return closeReason_; }
     const ClientInfo& client() const { return client_; }
     const PlayerState& playerState() const { return player_; }
+
+    // ---- credentials and pairing (the operator's side)
+
+    /// The PSK that keys the session now.
+    PskKind psk() const { return psk_; }
+    bool paired() const { return psk_ == PskKind::LongTerm; }
+    /// The reason this connection is held at empty activities (None: it is not).
+    Hold hold() const { return hold_; }
+    /// The operator approved this client for unpaired access: activates the roles if the connection is held for approval. @return false if nothing to do
+    bool approve();
+    /// The operator entered the pairing token of this client: re-handshakes to the pairing PSK and runs the Pairing PSK flow. @param clientKey the key from the token, which must be the
+    /// client_id of this connection. @return false if it does not match, the client does not offer the method, or the session is not ready (see {@link #hold()})
+    bool pairWithToken(const uint8_t clientKey[32], const uint8_t pairingPsk[32]);
+    /// Unpairs a paired client (server/unpair); the owner removes the record in onUnpaired.
+    bool unpair();
+    /// Closes the connection from the owner's side.
+    void abort(const char* reason) { close(reason); }
+    PairState pairState() const { return pairState_; }
 
     // ---- the stream of the player role (only while active and the client has the role)
 
@@ -173,6 +223,19 @@ private:
     void onClientTime(const Json& payload);
     void onClientCommand(const Json& payload);
     void sendControllerState();
+    void onClientHelloDone();
+    void activateRoles();
+    void holdConnection(Hold reason);
+    void sendActivate(bool playback, bool pairing, bool roles, bool player, bool controller);
+    bool startRehandshake(const uint8_t psk[32], PskKind kind);
+    void onNoiseInside(const Json& payload);
+    void onPairInit(const Json& payload);
+    void onPairFinalize(const Json& payload);
+    void onClientGoodbye(const Json& payload);
+    void onPairAbort(const Json& payload);
+    void finishRehandshake();
+    void startPairingActivation();
+    void failPairing(const char* reason);
     void sendGroupUpdate();
     void sendMessage(int id, const uint8_t* body, size_t len);
     void sendJson(const std::string& json);
@@ -191,10 +254,27 @@ private:
     uint8_t clientStatic_[32];
     std::unique_ptr<NoiseInitiator> noise_;
     NoiseTransport transport_;
+    ClientCredentials creds_;
+    PskKind psk_ = PskKind::Sentinel;
+    uint8_t psk_bytes_[32];
+    Hold hold_ = Hold::None;
+    bool mismatch_ = false;                 // the client answered with the Sentinel PSK where a credential was referenced
+    PairState pairState_ = PairState::None;
+    uint32_t pairingIndex_ = 0;         // pairing activations sent since the last Noise handshake
+    int64_t pairWaitSince_ = 0;
+    // a re-handshake in progress (message 1 sent under the old keys)
+    std::unique_ptr<NoiseInitiator> reNoise_;
+    uint8_t rePsk_[32];
+    PskKind reKind_ = PskKind::Sentinel;
+    bool reThenPairing_ = false;
+    bool unpairSent_ = false;
+    int64_t unpairSentAt_ = 0;
 
     ClientInfo client_;
     PlayerState player_;
     bool activated_;
+    bool servesPlayer_ = false;
+    bool servesController_ = false;
     bool controllerActive_;
     ControllerState controllerState_;
     bool controllerStateSent_;

@@ -9,6 +9,7 @@
 
 #include "clock.h"
 #include "noise.h"
+#include "pairing_records.h"
 #include "role.h"
 
 namespace sp {
@@ -21,7 +22,15 @@ struct SessionConfig {
     uint8_t staticPublic[32] = {0};
     /// Whether a server that this client is not paired with may use it (the client's "unpaired access").
     bool allowUnpaired = true;
+    /// The pairing PSK of this device (32 bytes from a CSPRNG, kept across reboots) and whether it has one. Without it the Pairing PSK method is not available.
+    uint8_t pairingPsk[32] = {0};
+    bool hasPairingPsk = false;
+    /// The long-term PSKs of the servers this client is paired with (not owned; null: no pairing records, every session is keyed by the Sentinel PSK).
+    PairingRecords* records = nullptr;
 };
+
+/// The PSK that keys a session (see the Pre-Shared Key section of the specification).
+enum class PskKind { Sentinel, Pairing, LongTerm };
 
 /// What the session needs of its owner.
 class SessionHooks {
@@ -32,6 +41,8 @@ public:
     /// Monotonic microseconds of this device.
     virtual int64_t nowMicros() = 0;
     virtual void randomBytes(uint8_t* out, size_t len) = 0;
+    /// The pairing records changed (a pairing finished, a server unpaired this client): the owner persists them.
+    virtual void recordsChanged() {}
 };
 
 class Session : public RoleContext {
@@ -61,6 +72,13 @@ public:
     bool roleActive() const { return roleActive_; }
     /// The server declared the playback activity (the data of the active roles may come).
     bool playback() const { return playback_; }
+    /// The PSK that keys the session now and whether it is a paired one (a long-term PSK).
+    PskKind psk() const { return psk_; }
+    bool paired() const { return psk_ == PskKind::LongTerm; }
+    /// A pairing attempt is in progress (the new PSK was sent, the server has not confirmed yet).
+    bool pairing() const { return pairPending_; }
+    /// What the server did last about pairing, for the status page: "", "paired", "unpaired", "aborted", "timeout".
+    const std::string& pairingResult() const { return pairingResult_; }
     bool hasClock() override { return clock_.hasEstimate(); }
     int64_t localTimeOfServer(int64_t serverMicros) override { return serverMicros - clock_.offsetMicros(); }
     int64_t serverNowMicros() override { return clock_.serverTimeAt(hooks_.nowMicros()); }
@@ -79,6 +97,15 @@ private:
     void sendMessage(int id, const uint8_t* body, size_t len);
     void onServerHello(const Json& payload);
     void onActivate(const Json& payload);
+    void onRehandshake(const Json& payload);
+    void onPairFinalize();
+    void onUnpair();
+    void startPairingPsk(uint32_t index);
+    bool answerHandshake(const uint8_t* prologue, size_t prologueLen, const std::vector<uint8_t>& m1, bool initial, std::vector<uint8_t>& m2,
+                         NoiseTransport& next, PskKind& kind);
+    bool choosePsk(const std::string& pskId, const std::string& category, bool initial, uint8_t psk[32], PskKind& kind);
+    void sendProtocol(const std::string& json) { sendMessage(0, (const uint8_t*)json.data(), json.size()); }
+    void goodbye(const char* reason);
     void onStreamStart(const Json& payload);
     void onStreamClear(const Json& payload);
     void onStreamEnd(const Json& payload);
@@ -98,6 +125,16 @@ private:
     uint8_t serverStatic_[32];
     std::unique_ptr<NoiseResponder> noise_;
     NoiseTransport transport_;
+    PskKind psk_;
+    bool rehandshaking_;   // a re-handshake answered: until the next server/activate no application message goes out
+    bool stateDirty_;      // client/state was asked for during the re-handshake
+    uint32_t pairingIndex_;  // pairing activations received since the last Noise handshake
+    bool pairPending_;
+    uint8_t pendingPsk_[32];
+    int64_t pairStartedAt_;
+    std::string pairingResult_;
+    bool haveActiveRoles_;
+    std::vector<std::string> activeRoleIds_;
 
     /// A role of this session: chosen by the server (listed in active_roles), and whether its data may come (chosen and the playback activity).
     struct Slot {

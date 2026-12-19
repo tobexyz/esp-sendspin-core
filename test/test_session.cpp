@@ -242,10 +242,16 @@ TEST(session_admission_follows_the_unpaired_rules) {
         CHECK_STR(g.get("payload")->get("reason")->asString(), "pairing_required");
     }
     {
-        Rig r(false);  // an idle activation (no activity) is allowed even then
+        Rig r(false);  // an idle activation (no activity, no roles) is allowed even then
+        CHECK(r.handshake());
+        activate(r, false, "[]");
+        CHECK(!r.session->closed());
+    }
+    {
+        Rig r(false);  // roles on a connection that unpaired access would make playback-capable: pairing_required, as without the playback activity
         CHECK(r.handshake());
         activate(r, false);
-        CHECK(!r.session->closed());
+        CHECK(r.session->closed());
     }
     {
         Rig r;
@@ -394,7 +400,7 @@ TEST(session_times_out_a_handshake_and_a_silent_server) {
     }
 }
 
-TEST(session_a_rehandshake_is_refused_because_pairing_is_not_implemented) {
+TEST(session_a_rehandshake_message_that_does_not_verify_closes_the_connection) {
     Rig r;
     CHECK(r.handshake());
     activate(r);

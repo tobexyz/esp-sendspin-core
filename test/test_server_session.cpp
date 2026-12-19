@@ -3,146 +3,15 @@
 #include "check.h"
 #include "curve25519.h"
 #include "fake_server.h"
+#include "pair_rig.h"
 #include "role_player.h"
 #include "server_session.h"
 #include "session.h"
 
-namespace {
-
+using tst::Pair;
+using tst::RecordingSink;
+using tst::Listener;
 using tst::seqKey;
-
-/// What the player's sink saw.
-struct RecordingSink : sp::PlayerSink {
-    struct Chunk {
-        int64_t timestamp;
-        size_t len;
-    };
-    bool started = false, ended = false, cleared = false, clearHasFrom = false;
-    sp::PcmFormat format;
-    int64_t clearFrom = 0;
-    std::vector<Chunk> chunks;
-    int volume = -1;
-    int muted = -1;
-    int delay = -1;
-    bool start(const sp::PcmFormat& f) override {
-        started = true;
-        ended = false;
-        format = f;
-        return true;
-    }
-    bool chunk(int64_t ts, const uint8_t*, size_t len) override {
-        chunks.push_back({ts, len});
-        return true;
-    }
-    void clear(bool has, int64_t from) override {
-        cleared = true;
-        clearHasFrom = has;
-        clearFrom = from;
-    }
-    void end() override { ended = true; }
-    void setVolume(int p) override { volume = p; }
-    void setMuted(bool m) override { muted = m ? 1 : 0; }
-    void setOutputDelayMs(int ms) override { delay = ms; }
-};
-
-struct Listener : sp::ServerSessionListener {
-    int ready = 0, states = 0;
-    std::string closed;
-    sp::PlayerState last;
-    void onReady() override { ready++; }
-    void onPlayerState(const sp::PlayerState& s) override {
-        states++;
-        last = s;
-    }
-    void onClosed(const std::string& r) override { closed = r; }
-};
-
-/// A server session and a client session (the speaker's) connected without a network. The two devices have clocks that differ by a known amount.
-struct Pair {
-    tst::Wire serverWire, clientWire;
-    sp::ServerSessionConfig serverCfg;
-    sp::SessionConfig clientCfg;
-    RecordingSink sink;
-    sp::PlayerConfig playerCfg;
-    std::unique_ptr<sp::PlayerRole> player;
-    std::unique_ptr<sp::ServerSession> server;
-    std::unique_ptr<sp::Session> client;
-    Listener listener;
-    static constexpr int64_t kServerAhead = 5000000;  // the server's clock reads 5 s more than the client's
-
-    explicit Pair(bool clientAllowsUnpaired = true) {
-        seqKey(serverCfg.staticPrivate, 2);
-        sp::x25519Base(serverCfg.staticPublic, serverCfg.staticPrivate);
-        serverCfg.name = "Test server";
-        seqKey(clientCfg.staticPrivate, 1);
-        sp::x25519Base(clientCfg.staticPublic, clientCfg.staticPrivate);
-        clientCfg.name = "Test speaker";
-        clientCfg.productName = "test-speaker";
-        clientCfg.softwareVersion = "1.2";
-        clientCfg.allowUnpaired = clientAllowsUnpaired;
-        playerCfg.supportsFlac = false;
-        player.reset(new sp::PlayerRole(playerCfg, sink));
-        serverWire.now = 1000000 + kServerAhead;
-        clientWire.now = 1000000;
-        server.reset(new sp::ServerSession(serverCfg, serverWire));
-        server->setListener(&listener);
-        client.reset(new sp::Session(clientCfg, clientWire));
-        client->addRole(player.get());
-    }
-
-    /// Moves what each side wrote to the other until nothing is left. @return the number of messages moved
-    int pump() {
-        int moved = 0;
-        for (int round = 0; round < 200; round++) {
-            bool any = false;
-            while (!serverWire.texts.empty()) {
-                std::string t = serverWire.texts.front();
-                serverWire.texts.pop_front();
-                client->onMessage(true, (const uint8_t*)t.data(), t.size());
-                any = true;
-                moved++;
-            }
-            while (!serverWire.binaries.empty()) {
-                std::vector<uint8_t> b = serverWire.binaries.front();
-                serverWire.binaries.pop_front();
-                client->onMessage(false, b.data(), b.size());
-                any = true;
-                moved++;
-            }
-            while (!clientWire.texts.empty()) {
-                std::string t = clientWire.texts.front();
-                clientWire.texts.pop_front();
-                server->onMessage(true, (const uint8_t*)t.data(), t.size());
-                any = true;
-                moved++;
-            }
-            while (!clientWire.binaries.empty()) {
-                std::vector<uint8_t> b = clientWire.binaries.front();
-                clientWire.binaries.pop_front();
-                server->onMessage(false, b.data(), b.size());
-                any = true;
-                moved++;
-            }
-            if (!any) break;
-        }
-        return moved;
-    }
-
-    /// Both devices' time moves by the same amount.
-    void advance(int64_t micros) {
-        serverWire.now += micros;
-        clientWire.now += micros;
-    }
-
-    bool connect() {
-        server->start();
-        client->start();  // the client sends client/init
-        pump();
-        return server->active() && client->phase() == sp::Session::Active;
-    }
-};
-
-}  // namespace
 
 TEST(server_session_connects_to_a_client_and_activates_its_player) {
     Pair p;
@@ -317,14 +186,21 @@ TEST(server_session_group_update_is_accepted_by_the_client) {
     CHECK(p.client->phase() == sp::Session::Active);
 }
 
-TEST(server_session_closes_on_a_client_that_wants_pairing_first) {
+TEST(server_session_holds_a_client_that_wants_pairing_first_and_does_not_play_to_it) {
     Pair p(false);  // the client takes no server that it is not paired with
     p.server->start();
     p.client->start();
     p.pump();
-    CHECK(p.server->closed());
-    CHECK_EQ(p.server->closeReason(), std::string("pairing required"));
-    CHECK_EQ(p.listener.closed, std::string("pairing required"));
+    CHECK(!p.server->closed());
+    CHECK(!p.server->active());
+    CHECK(p.server->phase() == sp::ServerSession::Held);
+    CHECK(p.server->hold() == sp::Hold::PairingRequired);
+    CHECK_EQ(p.listener.held, 1);
+    CHECK_EQ(p.listener.ready, 0);
+    CHECK(!p.client->roleActive());
+    CHECK(!p.client->playback());
+    sp::OfferedFormat f{"pcm", sp::PcmFormat{48000, 2, 16}};
+    CHECK(!p.server->startStream(f));  // nothing is streamed to a client that was not admitted
 }
 
 TEST(server_session_closes_on_a_wrong_first_message) {

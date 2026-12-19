@@ -63,16 +63,9 @@ void NoiseTransport::wipe() {
     ready_ = false;
 }
 
-// ------------------------------------------------------------------ the responder
+// ------------------------------------------------------------------ the state of both sides
 
-NoiseResponder::NoiseResponder(const uint8_t* prologue, size_t prologueLen, const uint8_t staticPrivate[32], const uint8_t staticPublic[32],
-                               const uint8_t remoteStatic[32])
-    : n_(0), hasKey_(false), read1_(false) {
-    memcpy(s_, staticPrivate, 32);
-    memcpy(sPub_, staticPublic, 32);
-    memcpy(rs_, remoteStatic, 32);
-    memset(re_, 0, 32);
-    memset(k_, 0, 32);
+void NoiseHandshakeState::start(const uint8_t* prologue, size_t prologueLen, const uint8_t initiatorStatic[32], const uint8_t responderStatic[32]) {
     size_t nameLen = sizeof(kProtocolName) - 1;
     if (nameLen <= 32) {
         memset(h_, 0, 32);
@@ -82,18 +75,18 @@ NoiseResponder::NoiseResponder(const uint8_t* prologue, size_t prologueLen, cons
     }
     memcpy(ck_, h_, 32);
     mixHash(prologue, prologueLen);
-    mixHash(rs_, 32);    // the pre-message of the initiator, the server
-    mixHash(sPub_, 32);  // the pre-message of the responder, this client
+    mixHash(initiatorStatic, 32);  // the pre-messages: -> s  <- s
+    mixHash(responderStatic, 32);
 }
 
-void NoiseResponder::mixHash(const uint8_t* data, size_t len) {
+void NoiseHandshakeState::mixHash(const uint8_t* data, size_t len) {
     Sha256 s;
     s.update(h_, 32);
     s.update(data, len);
     s.final(h_);
 }
 
-void NoiseResponder::mixKey(const uint8_t* input, size_t len) {
+void NoiseHandshakeState::mixKey(const uint8_t* input, size_t len) {
     uint8_t out1[32], out2[32];
     noiseHkdf(ck_, input, len, out1, out2, nullptr);
     memcpy(ck_, out1, 32);
@@ -102,7 +95,7 @@ void NoiseResponder::mixKey(const uint8_t* input, size_t len) {
     hasKey_ = true;
 }
 
-void NoiseResponder::mixKeyAndHash(const uint8_t* input, size_t len) {
+void NoiseHandshakeState::mixKeyAndHash(const uint8_t* input, size_t len) {
     uint8_t out1[32], out2[32], out3[32];
     noiseHkdf(ck_, input, len, out1, out2, out3);
     memcpy(ck_, out1, 32);
@@ -112,7 +105,7 @@ void NoiseResponder::mixKeyAndHash(const uint8_t* input, size_t len) {
     hasKey_ = true;
 }
 
-bool NoiseResponder::encryptAndHash(const uint8_t* plain, size_t len, std::vector<uint8_t>& out) {
+bool NoiseHandshakeState::encryptAndHash(const uint8_t* plain, size_t len, std::vector<uint8_t>& out) {
     if (!hasKey_) {
         out.assign(plain, plain + len);
     } else {
@@ -123,7 +116,7 @@ bool NoiseResponder::encryptAndHash(const uint8_t* plain, size_t len, std::vecto
     return true;
 }
 
-bool NoiseResponder::decryptAndHash(const uint8_t* cipher, size_t len, std::string& plain) {
+bool NoiseHandshakeState::decryptAndHash(const uint8_t* cipher, size_t len, std::string& plain) {
     if (!hasKey_) {
         plain.assign((const char*)cipher, len);
     } else {
@@ -134,6 +127,26 @@ bool NoiseResponder::decryptAndHash(const uint8_t* cipher, size_t len, std::stri
     }
     mixHash(cipher, len);
     return true;
+}
+
+void NoiseHandshakeState::splitKeys(uint8_t k1[32], uint8_t k2[32]) { noiseHkdf(ck_, nullptr, 0, k1, k2, nullptr); }
+
+void NoiseHandshakeState::wipeState() {
+    memset(ck_, 0, 32);
+    memset(k_, 0, 32);
+    memset(h_, 0, 32);
+    memset(s_, 0, 32);
+}
+
+// ------------------------------------------------------------------ the responder
+
+NoiseResponder::NoiseResponder(const uint8_t* prologue, size_t prologueLen, const uint8_t staticPrivate[32], const uint8_t staticPublic[32],
+                               const uint8_t remoteStatic[32])
+    : read1_(false) {
+    memcpy(s_, staticPrivate, 32);
+    memcpy(sPub_, staticPublic, 32);
+    memcpy(rs_, remoteStatic, 32);
+    start(prologue, prologueLen, rs_, sPub_);  // the initiator is the server, the responder this client
 }
 
 bool NoiseResponder::readMessage1(const uint8_t* msg, size_t len, std::string& payload) {
@@ -173,15 +186,70 @@ bool NoiseResponder::writeMessage2(const uint8_t* payload, size_t payloadLen, co
 
 void NoiseResponder::split(NoiseTransport& transport) {
     uint8_t k1[32], k2[32];
-    noiseHkdf(ck_, nullptr, 0, k1, k2, nullptr);
+    splitKeys(k1, k2);
     // the initiator sends with k1 and receives with k2; this is the responder
     transport.set(k2, k1, h_);
     memset(k1, 0, 32);
     memset(k2, 0, 32);
-    memset(ck_, 0, 32);
-    memset(k_, 0, 32);
-    memset(h_, 0, 32);
-    memset(s_, 0, 32);
+    wipeState();
+}
+
+// ------------------------------------------------------------------ the initiator
+
+NoiseInitiator::NoiseInitiator(const uint8_t* prologue, size_t prologueLen, const uint8_t staticPrivate[32], const uint8_t staticPublic[32],
+                               const uint8_t remoteStatic[32])
+    : wrote1_(false), done_(false) {
+    memcpy(s_, staticPrivate, 32);
+    memcpy(sPub_, staticPublic, 32);
+    memcpy(rs_, remoteStatic, 32);
+    memset(e_, 0, 32);
+    start(prologue, prologueLen, sPub_, rs_);  // the initiator is this server, the responder the client
+}
+
+bool NoiseInitiator::writeMessage1(const uint8_t* payload, size_t payloadLen, const uint8_t ephemeralPrivate[32], std::vector<uint8_t>& out) {
+    if (wrote1_) return false;
+    wrote1_ = true;
+    memcpy(e_, ephemeralPrivate, 32);
+    uint8_t ePub[32], dh[32];
+    x25519Base(ePub, e_);
+    mixHash(ePub, 32);
+    mixKey(ePub, 32);
+    x25519(dh, e_, rs_);  // es
+    mixKey(dh, 32);
+    x25519(dh, s_, rs_);  // ss
+    mixKey(dh, 32);
+    memset(dh, 0, 32);
+    std::vector<uint8_t> body;
+    encryptAndHash(payload, payloadLen, body);
+    out.assign(ePub, ePub + 32);
+    out.insert(out.end(), body.begin(), body.end());
+    return true;
+}
+
+bool NoiseInitiator::readMessage2(const uint8_t* msg, size_t len, const uint8_t psk[32], std::string& payload) {
+    if (!wrote1_ || done_ || len < 32 + kTagLength) return false;
+    done_ = true;
+    memcpy(re_, msg, 32);
+    mixHash(re_, 32);
+    mixKey(re_, 32);
+    uint8_t dh[32];
+    x25519(dh, e_, re_);  // ee
+    mixKey(dh, 32);
+    x25519(dh, s_, re_);  // se
+    mixKey(dh, 32);
+    memset(dh, 0, 32);
+    mixKeyAndHash(psk, 32);
+    return decryptAndHash(msg + 32, len - 32, payload);
+}
+
+void NoiseInitiator::split(NoiseTransport& transport) {
+    uint8_t k1[32], k2[32];
+    splitKeys(k1, k2);
+    transport.set(k1, k2, h_);  // the initiator sends with k1 and receives with k2
+    memset(k1, 0, 32);
+    memset(k2, 0, 32);
+    memset(e_, 0, 32);
+    wipeState();
 }
 
 }  // namespace sp

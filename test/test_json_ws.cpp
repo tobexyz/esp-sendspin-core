@@ -219,3 +219,15 @@ TEST(ws_frames_are_unmasked_with_the_right_length_forms) {
     f = sp::wsFrame(sp::kOpBinary, big.data(), big.size());
     CHECK(f[1] == 127 && f.size() == 70010);
 }
+
+TEST(json_object_members_can_be_walked_in_order) {
+    sp::Json j;
+    CHECK(sp::Json::parse("{\"b\":1,\"a\":\"x\",\"c\":[2]}", j));
+    CHECK_EQ(j.size(), (size_t)3);
+    CHECK_EQ(j.keyAt(0), std::string("b"));
+    CHECK_EQ(j.valueAt(0).asInt(), (int64_t)1);
+    CHECK_EQ(j.keyAt(1), std::string("a"));
+    CHECK_EQ(j.valueAt(1).asString(), std::string("x"));
+    CHECK_EQ(j.keyAt(2), std::string("c"));
+    CHECK(j.valueAt(2).isArray());
+}

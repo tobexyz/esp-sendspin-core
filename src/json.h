@@ -65,6 +65,9 @@ public:
 
     size_t size() const { return type_ == Array ? items_.size() : members_.size(); }
     const Json& at(size_t i) const { return items_[i]; }
+    /// The members of an object in the order they were set or read (a name that was set twice is there twice; {@link #get} gives the last).
+    const std::string& keyAt(size_t i) const { return members_[i].first; }
+    const Json& valueAt(size_t i) const { return members_[i].second; }
     /// The member of an object, null if there is none (the last of equal names wins).
     const Json* get(const char* key) const;
     bool has(const char* key) const { return get(key) != nullptr; }

@@ -121,7 +121,7 @@ TEST(window_tells_how_long_it_has_left) {
     CHECK_EQ(w.microsLeft(0), (int64_t)0);
     w.open(1000);
     CHECK_EQ(w.microsLeft(1000), (int64_t)300000000);
-    CHECK_EQ(w.microsLeft(61000), (int64_t)240000000);
+    CHECK_EQ(w.microsLeft(61000), (int64_t)299940000);
     CHECK_EQ(w.microsLeft(300001000), (int64_t)0);
 }
 

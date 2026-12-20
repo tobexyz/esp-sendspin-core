@@ -116,6 +116,15 @@ TEST(codes_a_static_code_is_eight_digits_drawn_uniformly) {
 
 // ------------------------------------------------------------------ the pairing window
 
+TEST(window_tells_how_long_it_has_left) {
+    sp::PairingWindow w;
+    CHECK_EQ(w.microsLeft(0), (int64_t)0);
+    w.open(1000);
+    CHECK_EQ(w.microsLeft(1000), (int64_t)300000000);
+    CHECK_EQ(w.microsLeft(61000), (int64_t)240000000);
+    CHECK_EQ(w.microsLeft(300001000), (int64_t)0);
+}
+
 TEST(window_is_closed_until_a_gesture_opens_it) {
     sp::PairingWindow w;
     int a;

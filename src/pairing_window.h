@@ -21,6 +21,8 @@ public:
 
     /// Open and not expired. (An exhausted window is open.)
     bool isOpen(int64_t nowMicros) const;
+    /// The time an open window has left (0 when it is closed or has expired).
+    int64_t microsLeft(int64_t nowMicros) const { return isOpen(nowMicros) ? kLifetimeMicros - (nowMicros - openedAt_) : 0; }
     bool exhausted() const { return exhausted_; }
     /// The window admits a new attempt on this connection: it is open, not exhausted and carries no first attempt of another connection. Binds the window to the connection.
     bool tryStart(const void* connection, int64_t nowMicros);

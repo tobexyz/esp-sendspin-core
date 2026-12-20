@@ -134,6 +134,51 @@ void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) 
     memset(z, 0, sizeof(z));
 }
 
+void elligator2(uint8_t out[32], const uint8_t rBytes[32]) {
+    static const gf kA = {0x6D06, 7};      // 486662
+    static const gf kHalfA = {0xB683, 3};  // 243331 = A / 2
+    gf r, one, zero, v, rhs, t, w, c;
+    for (int i = 0; i < 16; i++) one[i] = zero[i] = 0;
+    one[0] = 1;
+    unpack25519(r, rBytes);  // bit 255 dropped; a value above p is the same field element
+    // v = -A / (1 + 2 r^2)
+    S(t, r);
+    A(t, t, t);
+    A(t, t, one);
+    inv25519(w, t);
+    M(v, kA, w);
+    Z(v, zero, v);
+    // rhs = v^3 + A v^2 + v = v (v^2 + A v + 1)
+    S(t, v);
+    M(w, kA, v);
+    A(t, t, w);
+    A(t, t, one);
+    M(rhs, t, v);
+    // epsilon = rhs^((p-1)/2), exponent 2^254 - 10: bits 253..4 set, then 0110
+    for (int i = 0; i < 16; i++) c[i] = rhs[i];
+    for (int a = 252; a >= 0; a--) {
+        S(c, c);
+        if (a >= 4 || a == 2 || a == 1) M(c, c, rhs);
+    }
+    uint8_t e[32];
+    pack25519(e, c);
+    bool isZero = true;
+    for (int i = 0; i < 32; i++) isZero = isZero && e[i] == 0;
+    bool isOne = e[0] == 1;
+    for (int i = 1; i < 32; i++) isOne = isOne && e[i] == 0;
+    // epsilon 1: u = v; epsilon -1: u = -v - A; epsilon 0: u = -A/2
+    gf u;
+    if (isOne) {
+        for (int i = 0; i < 16; i++) u[i] = v[i];
+    } else if (isZero) {
+        Z(u, zero, kHalfA);
+    } else {
+        Z(u, zero, v);
+        Z(u, u, kA);
+    }
+    pack25519(out, u);
+}
+
 void x25519Base(uint8_t out[32], const uint8_t scalar[32]) { x25519(out, scalar, kNine); }
 
 }  // namespace sp

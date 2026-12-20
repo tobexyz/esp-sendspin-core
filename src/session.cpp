@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "pairing_codes.h"
 #include "sp_base64.h"
 #include "json.h"
 
@@ -76,6 +77,9 @@ void Session::close(const char* reason) {
     noise_.reset();
     pairPending_ = false;
     memset(pendingPsk_, 0, sizeof(pendingPsk_));
+    party_.wipe();
+    code_ = Code::None;
+    if (cfg_.window != nullptr) cfg_.window->release(this);
 }
 
 void Session::onDisconnected() { close("disconnected"); }
@@ -304,12 +308,15 @@ void Session::handleJson(const uint8_t* body, size_t len) {
     if (t == "server/command") return onCommand(*payload);
     if (t == "noise/handshake") return onRehandshake(*payload);
     if (t == "server/pair-finalize") return onPairFinalize();
+    if (t == "server/pair-auth") return onPairAuth(*payload);
+    if (t == "server/pair-confirm") return onPairConfirm(*payload);
     if (t == "server/unpair") return onUnpair();
     if (t == "pair/abort") {
-        if (pairPending_) {
+        if (pairPending_ || codeAttempt() || code_ == Code::Held) {
             pairPending_ = false;
             memset(pendingPsk_, 0, 32);
             pairingResult_ = "aborted";
+            endCodeAttempt(false);
         }
         return;
     }
@@ -339,6 +346,13 @@ void Session::onServerHello(const Json& payload) {
     where.push(Json::string("device"));
     psk.set("locations", where);
     methods.set("pairing_psk", psk);
+    if (staticCodeOffered()) {
+        Json code = Json::object();
+        Json where2 = Json::array();
+        where2.push(Json::string("device"));
+        code.set("locations", where2);
+        methods.set("static_pairing_code", code);
+    }
     hello.set("supported_pair_methods", methods);
     Json unpaired = Json::object();
     unpaired.set("enabled", Json::boolean(cfg_.allowUnpaired));
@@ -377,6 +391,8 @@ void Session::onActivate(const Json& payload) {
         pairPending_ = false;
         memset(pendingPsk_, 0, 32);
     }
+    endCodeAttempt(false);  // an abandoned attempt neither closes nor exhausts the pairing window
+    discardPairing_ = false;
     bool wasRehandshake = rehandshaking_;
     rehandshaking_ = false;
     bool unpaired = psk_ != PskKind::LongTerm;
@@ -395,14 +411,15 @@ void Session::onActivate(const Json& payload) {
         const Json* p = payload.get("pairing");
         const Json* m = p != nullptr && p->isObject() ? p->get("method") : nullptr;
         if (m != nullptr && m->isString()) method = m->asString();
-        bool ok = method == "pairing_psk" && psk_ == PskKind::Pairing && cfg_.hasPairingPsk && cfg_.records != nullptr;
+        pairingIndex_++;  // every pairing activation counts, also one that is refused: the server counts it
+        bool ok = (method == "pairing_psk" && psk_ == PskKind::Pairing && cfg_.hasPairingPsk && cfg_.records != nullptr) ||
+                  (method == "static_pairing_code" && psk_ == PskKind::Sentinel && staticCodeOffered() && cfg_.records != nullptr);
         if (!ok) {
             Json a = Json::object();
             a.set("reason", Json::string("method_not_supported"));
             sendJson(message("pair/abort", a).dump());
             return;  // the connection stays open
         }
-        pairingIndex_++;
     }
     // active_roles: required on the first activation (omitted: empty), kept when a later one omits it
     if (activeRoles != nullptr || !haveActiveRoles_) {
@@ -440,7 +457,101 @@ void Session::onActivate(const Json& payload) {
     }
     stateDirty_ = false;
     if (!roleActive_) stateSent_ = false;
-    if (pairing) startPairingPsk(pairingIndex_);
+    if (pairing) {
+        if (method == "pairing_psk") startPairingPsk(pairingIndex_);
+        else startCodePairing();
+    }
+}
+
+/// The static pairing code flow, client side. The attempt is gesture-gated: without an open pairing window the client says it holds back (client/pair-pending);
+/// tick() starts the attempt when the gesture opens the window.
+void Session::startCodePairing() {
+    code_ = Code::Held;
+    if (cfg_.window->tryStart(this, hooks_.nowMicros())) return beginCodeAttempt();
+    std::string hint = cfg_.gestureHint.substr(0, 200);
+    Json p = Json::object();
+    p.set("pairing_index", Json::integer((int64_t)pairingIndex_));
+    if (!hint.empty()) p.set("message", Json::string(hint));
+    sendJson(message("client/pair-pending", p).dump());
+}
+
+void Session::beginCodeAttempt() {
+    code_ = Code::Init;
+    pairStartedAt_ = hooks_.nowMicros();
+    Json init = Json::object();
+    init.set("pairing_index", Json::integer((int64_t)pairingIndex_));
+    sendJson(message("client/pair-init", init).dump());
+}
+
+/// Ends the attempt locally. @param discardInFlight the pairing messages of the server that crossed our end are dropped silently until the next activation
+void Session::endCodeAttempt(bool discardInFlight) {
+    party_.wipe();
+    code_ = Code::None;
+    if (discardInFlight) discardPairing_ = true;
+}
+
+/// This client ends the attempt: pair/abort with the reason; the attempt's messages that are still in flight are discarded.
+void Session::abortAttempt(const char* reason) {
+    Json a = Json::object();
+    a.set("reason", Json::string(reason));
+    sendJson(message("pair/abort", a).dump());
+    pairPending_ = false;
+    memset(pendingPsk_, 0, 32);
+    endCodeAttempt(true);
+}
+
+void Session::onPairAuth(const Json& payload) {
+    if (discardPairing_) return;
+    if (code_ != Code::Init) return close("server/pair-auth out of sequence");
+    const Json* v = payload.get("pake_msg_1");
+    std::vector<uint8_t> share;
+    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), share) || share.size() != 32) return close("bad pake_msg_1");
+    pakeSid_ = pakeSid(transport_.handshakeHash(), pairingIndex_, 1);
+    uint8_t scalar[32];
+    hooks_.randomBytes(scalar, 32);
+    party_.start(false, std::vector<uint8_t>(cfg_.staticCode.begin(), cfg_.staticCode.end()), pakeSid_, scalar);
+    memset(scalar, 0, sizeof(scalar));
+    if (!party_.finish(share.data())) {
+        party_.wipe();
+        code_ = Code::None;
+        return close("bad pake_msg_1");  // a share that encodes a point of small order: a protocol error
+    }
+    Json out = Json::object();
+    out.set("pake_msg_2", Json::string(base64UrlEncode(party_.share(), 32)));
+    sendJson(message("client/pair-auth", out).dump());
+    code_ = Code::Authed;
+}
+
+void Session::onPairConfirm(const Json& payload) {
+    if (discardPairing_) return;
+    if (code_ != Code::Authed) return close("server/pair-confirm out of sequence");
+    const Json* v = payload.get("server_kc");
+    std::vector<uint8_t> tag;
+    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), tag) || tag.size() != 64) return close("bad server_kc");
+    if (!party_.verifyPeerTag(tag.data())) {
+        // the code is not the one of this device (or somebody else is on the line): the attempt counts against the window
+        if (cfg_.window != nullptr) cfg_.window->attemptFailed();
+        pairingResult_ = "aborted";
+        return abortAttempt("pairing_code_mismatch");
+    }
+    uint8_t mine[64];
+    party_.tag(mine);
+    Json confirm = Json::object();
+    confirm.set("client_kc", Json::string(base64UrlEncode(mine, 64)));
+    sendJson(message("client/pair-confirm", confirm).dump());
+    // the new long-term PSK, sealed under the key of the run; sent at once, without waiting for the server
+    hooks_.randomBytes(pendingPsk_, 32);
+    uint8_t sn[32];
+    sentinelPsk(sn);
+    if (memcmp(pendingPsk_, sn, 32) == 0) return close("bad random");
+    uint8_t wrapped[48];
+    wrapValue(transport_.suite(), WrapKind::Psk, pakeSid_, party_.sessionKey(), pendingPsk_, wrapped);
+    Json fin = Json::object();
+    fin.set("wrapped_psk", Json::string(base64UrlEncode(wrapped, 48)));
+    sendJson(message("client/pair-finalize", fin).dump());
+    party_.wipe();
+    code_ = Code::Confirmed;
+    pairPending_ = true;
 }
 
 /// The Pairing PSK flow, client side: pair-init and pair-finalize go out together (the specification: without waiting for the server).
@@ -460,6 +571,7 @@ void Session::startPairingPsk(uint32_t index) {
 }
 
 void Session::onPairFinalize() {
+    if (discardPairing_) return;  // in flight after this client ended the attempt
     if (!pairPending_ || cfg_.records == nullptr) return close("unexpected server/pair-finalize");
     // both sides keep the record now; a server that is already known gets its record replaced
     std::vector<std::string> pinned;
@@ -467,6 +579,10 @@ void Session::onPairFinalize() {
     pairPending_ = false;
     memset(pendingPsk_, 0, 32);
     pairingResult_ = "paired";
+    if (code_ == Code::Confirmed) {
+        code_ = Code::None;
+        if (cfg_.window != nullptr) cfg_.window->completed();  // a completed pairing closes the window
+    }
     hooks_.recordsChanged();
 }
 
@@ -495,6 +611,8 @@ void Session::onRehandshake(const Json& payload) {
     transport_ = next;
     psk_ = kind;
     pairingIndex_ = 0;
+    endCodeAttempt(false);
+    discardPairing_ = false;
     pairPending_ = false;
     memset(pendingPsk_, 0, 32);
     rehandshaking_ = true;
@@ -610,13 +728,11 @@ void Session::tick() {
     if (phase_ < WaitActivation && now - startedAt_ > kHandshakeLimit) return close("handshake timeout");
     if (phase_ == WaitActivation && now - startedAt_ > 2 * kHandshakeLimit) return close("not activated in time");
     if (phase_ == Active && roleActive_ && now - lastRx_ > kIdleLimit) return close("no traffic");  // the clock answers every 3 s
-    if (pairPending_ && now - pairStartedAt_ > kPairAttemptLimit) {
-        pairPending_ = false;
-        memset(pendingPsk_, 0, 32);
+    if (code_ == Code::Held && cfg_.window != nullptr && cfg_.window->tryStart(this, now)) beginCodeAttempt();
+    if ((pairPending_ || codeAttempt()) && now - pairStartedAt_ > kPairAttemptLimit) {
         pairingResult_ = "timeout";
-        Json a = Json::object();
-        a.set("reason", Json::string("attempt_timeout"));
-        sendJson(message("pair/abort", a).dump());
+        abortAttempt("attempt_timeout");  // neither closes nor exhausts the window
+        discardPairing_ = true;
     }
     serveClock();
     for (Slot& slot : roles_) slot.role->tick(now);

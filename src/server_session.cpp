@@ -4,6 +4,7 @@
 
 #include "json.h"
 #include "chachapoly.h"
+#include "pairing_codes.h"
 #include "sp_base64.h"
 
 namespace sp {
@@ -18,6 +19,8 @@ const size_t kMaxJson = 16384;
 const int64_t kHandshakeLimit = 30000000;     // 30 s for the opening exchange and the hello
 const int64_t kIdleLimit = 20000000;          // 20 s without a word of the client (its clock asks every 3 s)
 const int64_t kPairWaitLimit = 30000000;      // 30 s for the client's pair-init and pair-finalize
+const int64_t kCodeInitLimit = 330000000;     // the client may wait for its operator's gesture (the pairing window lives 5 minutes)
+const int64_t kCodeEntryLimit = 120000000;    // the operator types the code of the device (the client's attempt times out after 2 minutes)
 const int64_t kUnpairGrace = 5000000;         // 5 s for the client to say goodbye after server/unpair
 const size_t kMaxRoles = 16;
 const size_t kMaxFormats = 32;
@@ -264,6 +267,9 @@ void ServerSession::handleJson(const uint8_t* body, size_t len) {
     if (t == "noise/handshake") return onNoiseInside(*payload);
     if (reNoise_) return;  // old-key messages that crossed message 1 of a re-handshake are not processed
     if (t == "client/pair-init") return onPairInit(*payload);
+    if (t == "client/pair-pending") return onPairPending(*payload);
+    if (t == "client/pair-auth") return onClientPairAuth(*payload);
+    if (t == "client/pair-confirm") return onClientPairConfirm(*payload);
     if (t == "client/pair-finalize") return onPairFinalize(*payload);
     if (t == "pair/abort") return onPairAbort(*payload);
     if (t == "client/goodbye") return onClientGoodbye(*payload);
@@ -287,6 +293,8 @@ void ServerSession::onClientHello(const Json& payload) {
     client_.unpairedAccess = enabled != nullptr && enabled->isBool() && enabled->asBool();
     const Json* methods = payload.get("supported_pair_methods");
     client_.offersPairingPsk = methods != nullptr && methods->isObject() && methods->get("pairing_psk") != nullptr && methods->get("pairing_psk")->isObject();
+    client_.offersStaticCode =
+        methods != nullptr && methods->isObject() && methods->get("static_pairing_code") != nullptr && methods->get("static_pairing_code")->isObject();
     const Json* info = payload.get("device_info");
     if (info != nullptr && info->isObject()) {
         client_.productName = str(info->get("product_name"), 64);
@@ -377,22 +385,27 @@ void ServerSession::holdConnection(Hold reason) {
     if (listener_ != nullptr) listener_->onHeld(reason);
 }
 
-/// The pairing activation under the pairing PSK (the Pairing PSK Flow).
-void ServerSession::startPairingActivation() {
+/// The pairing activation: server/activate with the pairing activity and the method; one attempt is admitted per activation.
+void ServerSession::startCodeActivation(const char* method) {
     Json activate = Json::object();
     Json activities = Json::array();
     activities.push(Json::string("pairing"));
     activate.set("activities", activities);
     activate.set("active_roles", Json::array());
     Json pairing = Json::object();
-    pairing.set("method", Json::string("pairing_psk"));
+    pairing.set("method", Json::string(method));
     activate.set("pairing", pairing);
     hold_ = Hold::None;
     phase_ = Held;
     pairingIndex_++;
-    pairState_ = PairState::WaitInit;
     pairWaitSince_ = hooks_.nowMicros();
     sendJson(message("server/activate", activate).dump());
+}
+
+/// The pairing activation under the pairing PSK (the Pairing PSK Flow).
+void ServerSession::startPairingActivation() {
+    pairState_ = PairState::WaitInit;
+    startCodeActivation("pairing_psk");
 }
 
 bool ServerSession::approve() {
@@ -420,6 +433,45 @@ bool ServerSession::pairWithToken(const uint8_t clientKey[32], const uint8_t pai
     pairState_ = PairState::Rehandshake;
     reThenPairing_ = true;
     return startRehandshake(pairingPsk, PskKind::Pairing);
+}
+
+bool ServerSession::pairWithStaticCode() {
+    if (!client_.offersStaticCode || psk_ != PskKind::Sentinel || reNoise_ || pairState_ != PairState::None) return false;
+    if (phase_ != Held && !(phase_ == Active && !streaming_)) return false;
+    if (phase_ == Active) {
+        activated_ = false;
+        controllerActive_ = false;
+        phase_ = Held;
+    }
+    enteredCode_.clear();
+    deviceMessage_.clear();
+    party_.wipe();
+    pairState_ = PairState::CodeWaitInit;
+    startCodeActivation("static_pairing_code");
+    return true;
+}
+
+bool ServerSession::provideCode(const std::string& typed) {
+    if (pairState_ != PairState::CodeWaitInit && pairState_ != PairState::CodeWaitCode) return false;
+    std::string digits;
+    if (!normalizeDigits(typed, 8, digits)) return false;
+    enteredCode_ = digits;
+    if (pairState_ == PairState::CodeWaitCode) sendCodeAuth();
+    return true;
+}
+
+/// server/pair-auth: the server's CPace share for the code the operator typed (round 1; the static flow has no other).
+void ServerSession::sendCodeAuth() {
+    pakeSid_ = pakeSid(transport_.handshakeHash(), pairingIndex_, 1);
+    uint8_t scalar[32];
+    hooks_.randomBytes(scalar, 32);
+    party_.start(true, std::vector<uint8_t>(enteredCode_.begin(), enteredCode_.end()), pakeSid_, scalar);
+    memset(scalar, 0, sizeof(scalar));
+    Json p = Json::object();
+    p.set("pake_msg_1", Json::string(base64UrlEncode(party_.share(), 32)));
+    pairState_ = PairState::CodeWaitAuth;
+    pairWaitSince_ = hooks_.nowMicros();
+    sendJson(message("server/pair-auth", p).dump());
 }
 
 bool ServerSession::unpair() {
@@ -494,6 +546,8 @@ void ServerSession::finishRehandshake() {
 
 void ServerSession::failPairing(const char* reason) {
     pairState_ = PairState::None;
+    party_.wipe();
+    enteredCode_.clear();
     if (listener_ != nullptr) listener_->onPairingFailed(reason);
     holdConnection(Hold::PairingFailed);
 }
@@ -503,19 +557,81 @@ void ServerSession::onPairInit(const Json& payload) {
     if (index == nullptr || !index->isInt()) return close("bad client/pair-init");
     if (index->asInt() < (int64_t)pairingIndex_) return;  // left over from a pairing that was replaced
     if (index->asInt() > (int64_t)pairingIndex_) return close("bad pairing index");
+    if (pairState_ == PairState::CodeWaitInit) {
+        pairWaitSince_ = hooks_.nowMicros();
+        if (!enteredCode_.empty()) return sendCodeAuth();
+        pairState_ = PairState::CodeWaitCode;
+        return;
+    }
     if (pairState_ != PairState::WaitInit) return close("client/pair-init out of sequence");
     pairState_ = PairState::WaitFinalize;
     pairWaitSince_ = hooks_.nowMicros();
 }
 
+/// client/pair-pending: the client holds the attempt back (no pairing window). It does not start the attempt; the sentence is shown as the device's.
+void ServerSession::onPairPending(const Json& payload) {
+    const Json* index = payload.get("pairing_index");
+    if (index == nullptr || !index->isInt()) return close("bad client/pair-pending");
+    if (index->asInt() < (int64_t)pairingIndex_) return;
+    if (index->asInt() > (int64_t)pairingIndex_) return close("bad pairing index");
+    if (pairState_ == PairState::None) return;  // after a cancelling activation: still in flight
+    if (pairState_ != PairState::CodeWaitInit) return close("client/pair-pending out of sequence");
+    const Json* m = payload.get("message");
+    deviceMessage_ = m != nullptr && m->isString() ? m->asString().substr(0, 200) : std::string();
+}
+
+void ServerSession::onClientPairAuth(const Json& payload) {
+    if (pairState_ == PairState::None) return;  // in flight after the server left pairing
+    if (pairState_ != PairState::CodeWaitAuth) return close("client/pair-auth out of sequence");
+    const Json* v = payload.get("pake_msg_2");
+    std::vector<uint8_t> share;
+    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), share) || share.size() != 32) return close("bad pake_msg_2");
+    if (!party_.finish(share.data())) return close("bad pake_msg_2");  // a share of small order: a protocol error
+    uint8_t tag[64];
+    party_.tag(tag);
+    Json p = Json::object();
+    p.set("server_kc", Json::string(base64UrlEncode(tag, 64)));
+    pairState_ = PairState::CodeWaitConfirm;
+    pairWaitSince_ = hooks_.nowMicros();
+    sendJson(message("server/pair-confirm", p).dump());
+}
+
+void ServerSession::onClientPairConfirm(const Json& payload) {
+    if (pairState_ == PairState::None) return;
+    if (pairState_ != PairState::CodeWaitConfirm) return close("client/pair-confirm out of sequence");
+    const Json* v = payload.get("client_kc");
+    std::vector<uint8_t> tag;
+    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), tag) || tag.size() != 64) return close("bad client_kc");
+    if (!party_.verifyPeerTag(tag.data())) {
+        Json a = Json::object();
+        a.set("reason", Json::string("pairing_code_mismatch"));
+        sendJson(message("pair/abort", a).dump());
+        return failPairing("pairing_code_mismatch");  // the wrapped PSK that follows is discarded
+    }
+    pairState_ = PairState::CodeWaitFinalize;
+    pairWaitSince_ = hooks_.nowMicros();
+}
+
 void ServerSession::onPairFinalize(const Json& payload) {
-    if (pairState_ != PairState::WaitFinalize) {
+    bool code = pairState_ == PairState::CodeWaitFinalize;
+    if (pairState_ != PairState::WaitFinalize && !code) {
         if (pairState_ == PairState::None) return;  // after an abort or a cancelling activation: still in flight
         return close("client/pair-finalize out of sequence");
     }
-    const Json* v = payload.get("long_term_psk");
     std::vector<uint8_t> psk;
-    if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), psk) || psk.size() != 32) return close("bad long_term_psk");
+    if (code) {
+        const Json* w = payload.get("wrapped_psk");
+        std::vector<uint8_t> wrapped;
+        if (w == nullptr || !w->isString() || !base64UrlDecode(w->asString(), wrapped) || wrapped.size() != 48) return close("bad wrapped_psk");
+        psk.resize(32);
+        bool ok = unwrapValue(suite_, WrapKind::Psk, pakeSid_, party_.sessionKey(), wrapped.data(), psk.data());
+        party_.wipe();
+        enteredCode_.clear();
+        if (!ok) return close("wrapped_psk does not open");
+    } else {
+        const Json* v = payload.get("long_term_psk");
+        if (v == nullptr || !v->isString() || !base64UrlDecode(v->asString(), psk) || psk.size() != 32) return close("bad long_term_psk");
+    }
     uint8_t sn[32];
     sentinelPsk(sn);
     if (memcmp(psk.data(), sn, 32) == 0 || memcmp(psk.data(), psk_bytes_, 32) == 0) return close("protocol error: unusable long-term PSK");
@@ -652,8 +768,14 @@ void ServerSession::tick() {
     if (phase_ != Active && phase_ != Held && now - startedAt_ > kHandshakeLimit) return close("handshake timeout");
     // a held connection carries no traffic of its own: the client's clock only runs for an active role
     if (phase_ == Active && now - lastRx_ > kIdleLimit) return close("no traffic");
-    if ((pairState_ == PairState::WaitInit || pairState_ == PairState::WaitFinalize) && now - pairWaitSince_ > kPairWaitLimit) failPairing("timeout");
+    if (pairingPending() && now - pairWaitSince_ > pairWaitLimit()) failPairing("timeout");
     if (unpairSent_ && now - unpairSentAt_ > kUnpairGrace) close("unpaired");
+}
+
+int64_t ServerSession::pairWaitLimit() const {
+    if (pairState_ == PairState::CodeWaitInit) return kCodeInitLimit;
+    if (pairState_ == PairState::CodeWaitCode) return kCodeEntryLimit;
+    return kPairWaitLimit;
 }
 
 bool ServerSession::canStream() const { return phase_ == Active && client_.hasPlayer && !reNoise_; }

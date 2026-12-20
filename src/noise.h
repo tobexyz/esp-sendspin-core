@@ -31,6 +31,7 @@ public:
     /// @return false if the message does not verify (a repeated or reordered one included) or is too long/short
     bool decrypt(const uint8_t* cipher, size_t len, std::vector<uint8_t>& plain);
     const uint8_t* handshakeHash() const { return hash_; }
+    Suite suite() const { return suite_; }
     void wipe();
 
 private:

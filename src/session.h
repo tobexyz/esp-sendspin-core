@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "clock.h"
+#include "cpace.h"
 #include "noise.h"
 #include "pairing_records.h"
+#include "pairing_window.h"
 #include "role.h"
 
 namespace sp {
@@ -27,6 +29,13 @@ struct SessionConfig {
     bool hasPairingPsk = false;
     /// The long-term PSKs of the servers this client is paired with (not owned; null: no pairing records, every session is keyed by the Sentinel PSK).
     PairingRecords* records = nullptr;
+    /// The static pairing code of this device: 8 digits drawn from a CSPRNG per device, shown on the device (its web page, a label). Empty: the static_pairing_code
+    /// method is not offered. It is offered only together with {@link #window}: every code attempt is gated by a pairing window.
+    std::string staticCode;
+    /// The pairing window of the device (not owned): an operator gesture on the device opens it. Null: no code-based pairing.
+    PairingWindow* window = nullptr;
+    /// What client/pair-pending tells the operator to do while the attempt waits for the window (at most 200 bytes).
+    std::string gestureHint = "Press the pairing button on the device";
     /// The cipher suite this client announces in client/init. A client needs only one; ChaChaPoly suits devices without AES hardware.
     Suite suite = Suite::ChaChaPoly;
 };
@@ -81,6 +90,10 @@ public:
     bool pairing() const { return pairPending_; }
     /// What the server did last about pairing, for the status page: "", "paired", "unpaired", "aborted", "timeout".
     const std::string& pairingResult() const { return pairingResult_; }
+    /// A code-based attempt waits for the pairing window (client/pair-pending was sent).
+    bool awaitingGesture() const { return code_ == Code::Held; }
+    /// A code-based attempt is running (from client/pair-init to its end).
+    bool codeAttempt() const { return code_ == Code::Init || code_ == Code::Authed || code_ == Code::Confirmed; }
     bool hasClock() override { return clock_.hasEstimate(); }
     int64_t localTimeOfServer(int64_t serverMicros) override { return serverMicros - clock_.offsetMicros(); }
     int64_t serverNowMicros() override { return clock_.serverTimeAt(hooks_.nowMicros()); }
@@ -103,6 +116,13 @@ private:
     void onPairFinalize();
     void onUnpair();
     void startPairingPsk(uint32_t index);
+    void startCodePairing();
+    void beginCodeAttempt();
+    void endCodeAttempt(bool discardInFlight);
+    void onPairAuth(const Json& payload);
+    void onPairConfirm(const Json& payload);
+    void abortAttempt(const char* reason);
+    bool staticCodeOffered() const { return !cfg_.staticCode.empty() && cfg_.window != nullptr; }
     bool answerHandshake(const uint8_t* prologue, size_t prologueLen, const std::vector<uint8_t>& m1, bool initial, std::vector<uint8_t>& m2,
                          NoiseTransport& next, PskKind& kind);
     bool choosePsk(const std::string& pskId, const std::string& category, bool initial, uint8_t psk[32], PskKind& kind);
@@ -135,6 +155,12 @@ private:
     uint8_t pendingPsk_[32];
     int64_t pairStartedAt_;
     std::string pairingResult_;
+    // the code-based flow: the attempt, its CPace run, and whether pairing messages are discarded until the next activation (this client ended the attempt)
+    enum class Code { None, Held, Init, Authed, Confirmed };
+    Code code_ = Code::None;
+    bool discardPairing_ = false;
+    cpace::Party party_;
+    std::vector<uint8_t> pakeSid_;
     bool haveActiveRoles_;
     std::vector<std::string> activeRoleIds_;
 

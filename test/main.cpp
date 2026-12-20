@@ -9,6 +9,7 @@ int main(int argc, char** argv) {
         c.fn();
         ran++;
         printf("%s %s\n", tst::failures() == before ? "ok  " : "FAIL", c.name);
+        fflush(stdout);  // a test that crashes must not lose the lines before it
     }
     printf("%d tests, %d failed checks\n", ran, tst::failures());
     return tst::failures() == 0 ? 0 : 1;

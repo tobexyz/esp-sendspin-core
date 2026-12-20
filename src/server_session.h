@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "cpace.h"
 #include "json.h"
 #include "noise.h"
 #include "role_player.h"
@@ -66,6 +67,7 @@ struct ClientInfo {
     std::vector<std::string> roles;  // supported_roles, for example "player@v1"
     bool unpairedAccess = false;     // the client takes a server that it is not paired with
     bool offersPairingPsk = false;   // supported_pair_methods has pairing_psk
+    bool offersStaticCode = false;   // supported_pair_methods has static_pairing_code
     bool hasPlayer = false;
     bool hasController = false;
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
@@ -130,7 +132,8 @@ class ServerSession {
 public:
     enum Phase { Idle, WaitClientInit, WaitNoise, WaitClientHello, Held, Active, Closed };
     /// How far a pairing the server drives is.
-    enum class PairState { None, Rehandshake, WaitInit, WaitFinalize };
+    /// (WaitInit, WaitFinalize: the Pairing PSK flow. The Code states: the static pairing code flow, in the order of its messages.)
+    enum class PairState { None, Rehandshake, WaitInit, WaitFinalize, CodeWaitInit, CodeWaitCode, CodeWaitAuth, CodeWaitConfirm, CodeWaitFinalize };
 
     ServerSession(const ServerSessionConfig& config, SessionHooks& hooks);
 
@@ -164,6 +167,13 @@ public:
     /// The operator entered the pairing token of this client: re-handshakes to the pairing PSK and runs the Pairing PSK flow. @param clientKey the key from the token, which must be the
     /// client_id of this connection. @return false if it does not match, the client does not offer the method, or the session is not ready (see {@link #hold()})
     bool pairWithToken(const uint8_t clientKey[32], const uint8_t pairingPsk[32]);
+    /// The operator picks the static pairing code for this client: server/activate with the method. The client holds the attempt back until its operator opened the pairing window
+    /// on the device (deviceMessage() says what to do). @return false if the client does not offer the method or the session is not ready
+    bool pairWithStaticCode();
+    /// The operator typed the pairing code of the device (separators are ignored). Accepted while the attempt waits for it or has not started yet. @return false if it is not 8 digits or not wanted now
+    bool provideCode(const std::string& typed);
+    /// The sentence the client sent while it holds the attempt back (from an unauthenticated peer: show it as the device's words), or empty.
+    const std::string& deviceMessage() const { return deviceMessage_; }
     /// Unpairs a paired client (server/unpair); the owner removes the record in onUnpaired.
     bool unpair();
     /// Closes the connection from the owner's side.
@@ -231,6 +241,13 @@ private:
     bool startRehandshake(const uint8_t psk[32], PskKind kind);
     void onNoiseInside(const Json& payload);
     void onPairInit(const Json& payload);
+    void onPairPending(const Json& payload);
+    void onClientPairAuth(const Json& payload);
+    void onClientPairConfirm(const Json& payload);
+    void sendCodeAuth();
+    void startCodeActivation(const char* method);
+    int64_t pairWaitLimit() const;
+    bool pairingPending() const { return pairState_ != PairState::None && pairState_ != PairState::Rehandshake; }
     void onPairFinalize(const Json& payload);
     void onClientGoodbye(const Json& payload);
     void onPairAbort(const Json& payload);
@@ -264,6 +281,11 @@ private:
     PairState pairState_ = PairState::None;
     uint32_t pairingIndex_ = 0;         // pairing activations sent since the last Noise handshake
     int64_t pairWaitSince_ = 0;
+    // the static pairing code flow
+    std::string enteredCode_;   // typed by the operator: the 8 digits
+    std::string deviceMessage_;
+    cpace::Party party_;
+    std::vector<uint8_t> pakeSid_;
     // a re-handshake in progress (message 1 sent under the old keys)
     std::unique_ptr<NoiseInitiator> reNoise_;
     uint8_t rePsk_[32];

@@ -34,3 +34,23 @@
 - Speaker, visualizer: `pairingPsk` created at first boot (hardware RNG), stored next to the identity (kept by the factory reset of the settings; cleared with a full reset), records stored as lines in NVS; web page:
   *Pairing* section (token with copy button, paired servers with remove, the unpaired switch that exists). Kit: `PairingStore` helper (records + pairing PSK in the `Store`), page parts.
 - Server: players list shows pairing state, a token field per player and for clients waiting at the controller port, approve and unpair buttons; records for players and controllers in NVS.
+
+
+## Phase 2a: static pairing code (CPace)
+- **Primitives** (`hash`, `curve25519`, `cpace`): SHA-512, HMAC-SHA-512, the Elligator 2 map of RFC 9380 on the existing X25519 field code, CPACE-X25519-SHA512 as initiator/responder
+  with explicit key confirmation. The draft's vectors (generator, shares, K, ISK, low-order and non-canonical inputs) pass. The confirmation tags (MAC key `SHA-512("CPaceMac" || sid || ISK)`,
+  tag = HMAC over `lv_cat(own share, own AD)`) are not in the draft's vectors: they follow YAACC's implementation and a run is checked against it (same scalars, same tags). The draft text itself was not reachable from the
+  sandbox, so that construction is unconfirmed against the draft.
+- **`PairingWindow`**: one per device, shared by its sessions. Opened by a gesture (5 min), bound to the connection that carries its first attempt, freed by the drop of that connection (unless exhausted),
+  exhausted by the 5th failed attempt (the client's check of `server_kc`), closed by a completed pairing or a cancelling gesture. A timeout or a cancelling activation neither closes nor exhausts it.
+- **Client** (`SessionConfig.staticCode`, `.window`): offers `static_pairing_code` in `client/hello` when it has both. On a pairing activation with that method (only on a Sentinel connection) it sends
+  `client/pair-pending` (with the hint) while no window admits the attempt, else `client/pair-init` at once; `tick()` starts the attempt when the gesture opens the window. `server/pair-auth` -> CPace as role B
+  (PRS = the 8 digits as UTF-8, sid with round 1) -> `client/pair-auth`; `server/pair-confirm`: verify `server_kc` (fail: `pair/abort pairing_code_mismatch`, counts against the window, further messages of the
+  attempt are discarded silently until the next activation) else `client/pair-confirm` and `client/pair-finalize {wrapped_psk}` back to back; `server/pair-finalize` persists the record and closes the window.
+  Protocol errors close without a message: out-of-sequence messages, wrong lengths, a share of small order. Attempt timeout 2 min from `pair-init`.
+- **Pairing index**: every pairing activation increments it, also one the client refuses (the server counts it). (This also fixes the Pairing PSK flow, which did not count a refused activation.)
+- **Server** (`pairWithStaticCode`, `provideCode`): activation with the method, `client/pair-pending` (the sentence is exposed as the device's words, at most 200 bytes), the operator's entry (8 digits, separators
+  ignored; may come before the client starts), `server/pair-auth` after both `pair-init` and the entry, `server/pair-confirm`, verification of `client_kc` (fail: `pair/abort pairing_code_mismatch`, wrapped PSK discarded,
+  connection held with `Hold::PairingFailed`), unwrapping of `wrapped_psk` (protocol error if it does not open or is the Sentinel), `onPaired`, `server/pair-finalize`, re-handshake to the new long-term PSK.
+  Waiting limits: 330 s for the gesture, 120 s for the operator's entry, 30 s for the rest.
+- **Static code of a device**: `generateStaticCode` draws 8 digits uniformly (rejection sampling). It is created at first boot, shown on the device's web page, and kept by a factory reset of the settings (cleared by a full reset).

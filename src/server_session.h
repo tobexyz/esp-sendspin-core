@@ -44,6 +44,8 @@ struct ServerSessionConfig {
     /// The roles this connection serves: the stream to a player, the commands of a controller. A client is activated for those of its roles that are served here.
     bool servePlayer = true;
     bool serveController = false;
+    /// A client that lists the metadata role gets it: server/state with the title, artist ... of the track that plays (see ServerSession::setMetadata).
+    bool serveMetadata = false;
     /// The group this client is part of, as group/update tells it: 32 random bytes in base64url (43 characters) and a name of at most 64 bytes.
     std::string groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     std::string groupName = "Sendspin";
@@ -70,6 +72,7 @@ struct ClientInfo {
     bool offersStaticCode = false;   // supported_pair_methods has static_pairing_code
     bool hasPlayer = false;
     bool hasController = false;
+    bool hasMetadata = false;
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
     uint32_t bufferCapacity = 0;         // player@v1_support.buffer_capacity: the most bytes of chunks that may be outstanding
     bool hasRole(const char* id) const;
@@ -106,6 +109,21 @@ struct ControllerCommand {
     int mute = -1;         // for "mute": 1 or 0
     int64_t positionMs = -1;  // for "seek"
     int64_t offsetMs = 0;     // for "seek_relative"
+};
+
+/// What the metadata role shows: the text of the track that plays and, if the server knows it, how far it is. Texts are cut at 255 bytes (artwork is not offered).
+struct TrackMetadata {
+    std::string title, artist, albumArtist, album;
+    int year = 0;   // 0: unknown
+    int track = 0;  // 0: unknown, else at least 1
+    bool hasProgress = false;
+    int64_t progressMs = 0;  // the position when the state is sent
+    int64_t durationMs = 0;  // 0: unlimited or unknown (a live stream)
+    int speedMilli = 1000;   // 1000 plays at normal speed, 0 is paused
+    bool operator==(const TrackMetadata& o) const {
+        return title == o.title && artist == o.artist && albumArtist == o.albumArtist && album == o.album && year == o.year && track == o.track &&
+               hasProgress == o.hasProgress && progressMs == o.progressMs && durationMs == o.durationMs && speedMilli == o.speedMilli;
+    }
 };
 
 class ServerSessionListener {
@@ -202,6 +220,13 @@ public:
     /// The state that controller clients are told; sent when the role is activated and again whenever it changes (not when it is the same).
     void setControllerState(const ControllerState& state);
 
+    // ---- the metadata role
+
+    bool metadataActive() const { return metadataActive_; }
+    /// The track that plays; sent (as a state that takes effect now) when the role is active and the value is not the one that was sent, and with the activation. Before the
+    /// connection is active the value is kept.
+    void setMetadata(const TrackMetadata& metadata);
+
     // ---- the group
 
     /// The state of the group of this client: group/update is sent after the activation and whenever it changes.
@@ -234,6 +259,7 @@ private:
     void onClientTime(const Json& payload);
     void onClientCommand(const Json& payload);
     void sendControllerState();
+    void sendMetadata();
     void onClientHelloDone();
     void activateRoles();
     void holdConnection(Hold reason);
@@ -302,6 +328,10 @@ private:
     bool controllerActive_;
     ControllerState controllerState_;
     bool controllerStateSent_;
+    bool servesMetadata_ = false;
+    bool metadataActive_ = false;
+    bool metadataSent_ = false;
+    TrackMetadata metadata_;
     bool groupPlaying_;
     std::string groupName_;
     bool groupSent_;

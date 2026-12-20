@@ -35,6 +35,11 @@ struct ScriptedClient {
     std::vector<uint8_t> sid;
     sp::cpace::Party party;
     bool offerStatic = true;
+    bool withPlayer = true;      // client/hello lists the player role (with its support object)
+    bool withMetadata = false;   // ... and the metadata role
+    bool withController = false; // ... and the controller role
+    bool keepActivation = false; // connect() keeps the server/activate it read in lastActivate
+    sp::Json lastActivate;
     bool allowUnpaired = false;
 
     ScriptedClient() {
@@ -83,12 +88,20 @@ struct ScriptedClient {
         sp::Json hello;
         if (!receive(hello) || typeOf(hello) != "server/hello") return false;
         std::string methods = offerStatic ? "{\"pairing_psk\":{},\"static_pairing_code\":{\"locations\":[\"device\"]}}" : "{\"pairing_psk\":{}}";
-        send("client/hello",
-             "{\"name\":\"Scripted\",\"supported_roles\":[\"player@v1\"],\"player@v1_support\":{\"supported_formats\":[{\"codec\":\"pcm\",\"sample_rate\":48000,"
-             "\"channels\":2,\"bit_depth\":16}],\"buffer_capacity\":1048576},\"supported_pair_methods\":" + methods + ",\"unpaired_access\":{\"enabled\":" +
-                 (allowUnpaired ? "true" : "false") + "}}");
+        std::string roles, support;
+        auto add = [&](const char* r) { roles += (roles.empty() ? "" : ",") + std::string("\"") + r + "\""; };
+        if (withPlayer) {
+            add("player@v1");
+            support = ",\"player@v1_support\":{\"supported_formats\":[{\"codec\":\"pcm\",\"sample_rate\":48000,\"channels\":2,\"bit_depth\":16}],\"buffer_capacity\":1048576}";
+        }
+        if (withMetadata) add("metadata@v1");
+        if (withController) add("controller@v1");
+        send("client/hello", "{\"name\":\"Scripted\",\"supported_roles\":[" + roles + "]" + support + ",\"supported_pair_methods\":" + methods +
+                                 ",\"unpaired_access\":{\"enabled\":" + (allowUnpaired ? "true" : "false") + "}}");
         sp::Json activate;
-        return receive(activate) && typeOf(activate) == "server/activate";
+        bool got = receive(activate) && typeOf(activate) == "server/activate";
+        if (keepActivation) lastActivate = activate;
+        return got;
     }
 
     void send(const std::string& type, const std::string& payload) {

@@ -161,6 +161,27 @@ TEST(metadata_role_progress_is_sent_when_given) {
     CHECK_EQ(metadataOf(j)->get("progress")->get("playback_speed")->asInt(), (int64_t)0);
 }
 
+TEST(metadata_role_a_moving_position_alone_is_not_a_new_state) {
+    MetaRig r;
+    CHECK(r.connect());
+    sp::Json j;
+    while (r.receive(j)) {
+    }
+    TrackMetadata m;
+    m.title = "Live";
+    m.hasProgress = true;
+    m.progressMs = 1000;
+    r.server->setMetadata(m);
+    CHECK(r.receive(j));
+    m.progressMs = 2000;  // a second later: the client extrapolates, nothing is sent
+    r.server->setMetadata(m);
+    CHECK(r.silent());
+    m.durationMs = 180000;  // a duration that becomes known is a change
+    r.server->setMetadata(m);
+    CHECK(r.receive(j));
+    CHECK_EQ(metadataOf(j)->get("progress")->get("track_progress")->asInt(), (int64_t)2000);  // with the position of now
+}
+
 TEST(metadata_role_strings_are_cut_at_255_bytes_without_breaking_a_character) {
     MetaRig r;
     CHECK(r.connect());

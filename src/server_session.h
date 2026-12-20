@@ -120,9 +120,11 @@ struct TrackMetadata {
     int64_t progressMs = 0;  // the position when the state is sent
     int64_t durationMs = 0;  // 0: unlimited or unknown (a live stream)
     int speedMilli = 1000;   // 1000 plays at normal speed, 0 is paused
+    /// The same state: the position is left out, because it only moves with the time (the client extrapolates it from the speed); a new state is sent when the texts, the
+    /// duration or the speed change.
     bool operator==(const TrackMetadata& o) const {
         return title == o.title && artist == o.artist && albumArtist == o.albumArtist && album == o.album && year == o.year && track == o.track &&
-               hasProgress == o.hasProgress && progressMs == o.progressMs && durationMs == o.durationMs && speedMilli == o.speedMilli;
+               hasProgress == o.hasProgress && durationMs == o.durationMs && speedMilli == o.speedMilli;
     }
 };
 

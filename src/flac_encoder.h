@@ -34,7 +34,7 @@ private:
     int maxBlock_ = 0;
     uint32_t frameNumber_ = 0;
     std::vector<uint8_t> header_;
-    std::vector<int32_t> sig_[4];  // left, right, mid, side (or the one channel)
+    std::vector<int32_t> sig_[2];  // the signals that are coded (for the choice of the channel coding the first one is the work buffer)
     std::vector<int32_t> res_;
 };
 

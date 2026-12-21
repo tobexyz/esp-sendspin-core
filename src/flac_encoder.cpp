@@ -280,6 +280,14 @@ void putCodedNumber(std::vector<uint8_t>& out, uint32_t v) {
     for (int i = extra - 1; i >= 0; i--) out.push_back((uint8_t)(0x80 | ((v >> (6 * i)) & 0x3F)));
 }
 
+/// One of the signals of a stereo block: 0 left, 1 right, 2 mid ((left + right) >> 1), 3 side (left - right).
+void makeSignal(const int16_t* pcm, int n, int which, int32_t* out) {
+    for (int i = 0; i < n; i++) {
+        int32_t l = pcm[2 * i], r = pcm[2 * i + 1];
+        out[i] = which == 0 ? l : which == 1 ? r : which == 2 ? (l + r) >> 1 : l - r;
+    }
+}
+
 }  // namespace
 
 bool FlacEncoder::init(int sampleRate, int channels, int maxBlockSize) {
@@ -290,7 +298,7 @@ bool FlacEncoder::init(int sampleRate, int channels, int maxBlockSize) {
     channels_ = channels;
     maxBlock_ = maxBlockSize;
     frameNumber_ = 0;
-    for (int c = 0; c < (channels == 2 ? 4 : 1); c++) sig_[c].assign((size_t)maxBlockSize, 0);
+    for (int c = 0; c < channels; c++) sig_[c].assign((size_t)maxBlockSize, 0);
     res_.assign((size_t)maxBlockSize, 0);
     // "fLaC", then one metadata block: the last one, type STREAMINFO, 34 bytes
     header_.assign({'f', 'L', 'a', 'C', 0x80, 0, 0, 34});
@@ -321,48 +329,45 @@ int FlacEncoder::encode(const int16_t* pcm, int frames, std::vector<uint8_t>& ou
         sub[0] = sig_[0].data();
         assignment = 0;
     } else {
-        int32_t* L = sig_[0].data();
-        int32_t* R = sig_[1].data();
-        int32_t* M = sig_[2].data();
-        int32_t* S = sig_[3].data();
-        for (int i = 0; i < n; i++) {
-            int32_t l = pcm[2 * i], rr = pcm[2 * i + 1];
-            L[i] = l;
-            R[i] = rr;
-            M[i] = (l + rr) >> 1;
-            S[i] = l - rr;
-        }
+        // the cost of each of the four signals, one after the other in the same buffer; then the two that are coded are made again
+        int32_t* x = sig_[0].data();
         uint64_t cL, cR, cM, cS;
-        bestOrder(L, n, 16, r, cL);
-        bestOrder(R, n, 16, r, cR);
-        bestOrder(M, n, 16, r, cM);
-        bestOrder(S, n, 17, r, cS);
+        makeSignal(pcm, n, 0, x);
+        bestOrder(x, n, 16, r, cL);
+        makeSignal(pcm, n, 1, x);
+        bestOrder(x, n, 16, r, cR);
+        makeSignal(pcm, n, 2, x);
+        bestOrder(x, n, 16, r, cM);
+        makeSignal(pcm, n, 3, x);
+        bestOrder(x, n, 17, r, cS);
         uint64_t best = cL + cR;
         assignment = 1;
-        sub[0] = L;
-        sub[1] = R;
+        int which[2] = {0, 1};
         if (cL + cS < best) {
             best = cL + cS;
             assignment = 8;
-            sub[0] = L;
-            sub[1] = S;
+            which[1] = 3;
             depth[1] = 17;
         }
         if (cS + cR < best) {
             best = cS + cR;
             assignment = 9;
-            sub[0] = S;
-            sub[1] = R;
+            which[0] = 3;
+            which[1] = 1;
             depth[0] = 17;
             depth[1] = 16;
         }
         if (cM + cS < best) {
             best = cM + cS;
             assignment = 10;
-            sub[0] = M;
-            sub[1] = S;
+            which[0] = 2;
+            which[1] = 3;
             depth[0] = 16;
             depth[1] = 17;
+        }
+        for (int c = 0; c < 2; c++) {
+            makeSignal(pcm, n, which[c], sig_[c].data());
+            sub[c] = sig_[c].data();
         }
     }
 

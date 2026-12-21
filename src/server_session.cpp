@@ -89,7 +89,9 @@ void ServerSession::close(const char* reason) {
     phase_ = Closed;
     closeReason_ = reason;
     streaming_ = false;
+    vizStreaming_ = false;
     outstanding_.clear();
+    vizOutstanding_.clear();
     transport_.wipe();
     noise_.reset();
     reNoise_.reset();
@@ -304,6 +306,13 @@ void ServerSession::onClientHello(const Json& payload) {
     client_.hasController = client_.hasRole("controller@v1");
     client_.hasMetadata = client_.hasRole("metadata@v1");
     client_.hasGroup = client_.hasRole(kGroupRole);
+    client_.hasVisualizer = client_.hasRole(kVisualizerRole);
+    if (client_.hasVisualizer) {
+        const Json* vs = payload.get("visualizer@v1_support");
+        const Json* cap = vs != nullptr && vs->isObject() ? vs->get("buffer_capacity") : nullptr;
+        if (cap != nullptr && cap->isInt() && cap->asInt() >= 0 && cap->asInt() <= 0x7FFFFFFF) client_.vizBufferCapacity = (uint32_t)cap->asInt();
+        else client_.hasVisualizer = false;  // the role without its support object is not served
+    }
     const Json* support = payload.get("player@v1_support");
     if (client_.hasPlayer && support != nullptr && support->isObject()) {
         const Json* formats = support->get("supported_formats");
@@ -333,12 +342,14 @@ void ServerSession::onClientHello(const Json& payload) {
     bool controller = cfg_.serveController && client_.hasController;
     bool metadata = cfg_.serveMetadata && client_.hasMetadata;
     bool group = cfg_.serveGroup && client_.hasGroup && groupStateSet_;
-    if (!player && !controller && !metadata && !group) return close("no role to serve");
+    bool visualizer = cfg_.serveVisualizer && client_.hasVisualizer;
+    if (!player && !controller && !metadata && !group && !visualizer) return close("no role to serve");
     if (!player) client_.hasPlayer = false;  // not served: streams are not started on this connection
     servesPlayer_ = player;
     servesController_ = controller;
     servesMetadata_ = metadata;
     servesGroup_ = group;
+    servesVisualizer_ = visualizer;
     activated_ = false;
     if (mismatch_) return holdConnection(Hold::CredentialMismatch);
     if (psk_ == PskKind::Pairing) {
@@ -364,6 +375,7 @@ void ServerSession::activateRoles() {
     if (servesController_) active.push(Json::string("controller@v1"));
     if (servesMetadata_) active.push(Json::string("metadata@v1"));
     if (servesGroup_) active.push(Json::string(kGroupRole));
+    if (servesVisualizer_) active.push(Json::string(kVisualizerRole));
     activate.set("active_roles", active);
     activated_ = true;
     controllerActive_ = servesController_;
@@ -371,6 +383,9 @@ void ServerSession::activateRoles() {
     metadataSent_ = false;
     groupActive_ = servesGroup_;
     groupStateSent_ = false;
+    vizActive_ = servesVisualizer_;
+    vizStreaming_ = false;
+    vizOutstanding_.clear();
     hold_ = Hold::None;
     pairState_ = PairState::None;
     phase_ = Active;
@@ -396,6 +411,8 @@ void ServerSession::holdConnection(Hold reason) {
     controllerActive_ = false;
     metadataActive_ = false;
     groupActive_ = false;
+    vizActive_ = false;
+    vizStreaming_ = false;
     phase_ = Held;
     sendJson(message("server/activate", activate).dump());
     if (listener_ != nullptr) listener_->onHeld(reason);
@@ -436,10 +453,12 @@ bool ServerSession::pairWithToken(const uint8_t clientKey[32], const uint8_t pai
     if (!client_.offersPairingPsk || reNoise_ || pairState_ != PairState::None) return false;
     if (phase_ != Held && !(phase_ == Active && !streaming_)) return false;
     if (phase_ == Active) {
+        endVisualizer();  // the stream of the role ends before the activation that takes the role away
         activated_ = false;
         controllerActive_ = false;
         metadataActive_ = false;
         groupActive_ = false;
+        vizActive_ = false;
         phase_ = Held;
     }
     hold_ = Hold::None;
@@ -457,10 +476,12 @@ bool ServerSession::pairWithStaticCode() {
     if (!client_.offersStaticCode || psk_ != PskKind::Sentinel || reNoise_ || pairState_ != PairState::None) return false;
     if (phase_ != Held && !(phase_ == Active && !streaming_)) return false;
     if (phase_ == Active) {
+        endVisualizer();  // the stream of the role ends before the activation that takes the role away
         activated_ = false;
         controllerActive_ = false;
         metadataActive_ = false;
         groupActive_ = false;
+        vizActive_ = false;
         phase_ = Held;
     }
     enteredCode_.clear();
@@ -676,6 +697,23 @@ void ServerSession::onClientGoodbye(const Json& payload) {
 }
 
 void ServerSession::onClientState(const Json& payload) {
+    if (vizActive_) {
+        VizRequest request;
+        int r = vizParseRequest(payload, request);
+        if (r < 0) return close("bad visualizer state");
+        const Json* available = payload.get("available");
+        bool changed = false;
+        if (available != nullptr && available->isBool() && available->asBool() != viz_.available) {
+            viz_.available = available->asBool();
+            changed = true;
+        }
+        if (r > 0) {
+            viz_.request = request;
+            viz_.known = true;
+            changed = true;
+        }
+        if (changed && listener_ != nullptr) listener_->onVisualizerState(viz_);
+    }
     const Json* p = payload.get("player");
     if (p == nullptr) return;
     if (!p->isObject()) return close("bad player state");
@@ -859,6 +897,60 @@ int64_t ServerSession::pairWaitLimit() const {
 }
 
 bool ServerSession::canStream() const { return phase_ == Active && client_.hasPlayer && !reNoise_; }
+
+bool ServerSession::canViz() const { return phase_ == Active && vizActive_ && !reNoise_; }
+
+bool ServerSession::startVisualizer(const VizServerConfig& config) {
+    if (!canViz() || !config.any()) return false;
+    Json start = Json::object();
+    start.set("server_transmitted", Json::integer(hooks_.nowMicros()));
+    start.set("visualizer", vizServerStreamObject(config));
+    if (!vizStreaming_) vizOutstanding_.clear();
+    vizStreaming_ = true;
+    sendJson(message("stream/start", start).dump());
+    return true;
+}
+
+uint32_t ServerSession::visualizerOutstandingBytes() {
+    int64_t now = hooks_.nowMicros();
+    while (!vizOutstanding_.empty() && vizOutstanding_.front().first <= now) vizOutstanding_.pop_front();
+    uint64_t sum = 0;
+    for (const auto& f : vizOutstanding_) sum += f.second;
+    return sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)sum;
+}
+
+bool ServerSession::sendVisualizerFrame(uint8_t type, int64_t timestampMicros, const std::vector<uint8_t>& body) {
+    if (!vizStreaming_ || !canViz() || type < kVizLoudness || type > kVizPeak || body.size() < 8) return false;
+    if (timestampMicros <= hooks_.nowMicros()) return false;  // already past: the client would drop it
+    uint32_t size = (uint32_t)body.size() + 1;
+    if ((uint64_t)visualizerOutstandingBytes() + size > client_.vizBufferCapacity) return false;
+    sendMessage(type, body.data(), body.size());
+    if (phase_ == Closed) return false;
+    vizOutstanding_.emplace_back(timestampMicros, size);
+    return true;
+}
+
+void ServerSession::clearVisualizer() {
+    if (!canViz()) return;
+    Json p = Json::object();
+    p.set("server_transmitted", Json::integer(hooks_.nowMicros()));
+    Json roles = Json::array();
+    roles.push(Json::string("visualizer"));
+    p.set("roles", roles);
+    vizOutstanding_.clear();
+    sendJson(message("stream/clear", p).dump());
+}
+
+void ServerSession::endVisualizer() {
+    if (!canViz() || !vizStreaming_) return;
+    Json p = Json::object();
+    Json roles = Json::array();
+    roles.push(Json::string("visualizer"));
+    p.set("roles", roles);
+    vizStreaming_ = false;
+    vizOutstanding_.clear();
+    sendJson(message("stream/end", p).dump());
+}
 
 bool ServerSession::startStream(const OfferedFormat& format, const std::vector<uint8_t>& codecHeader) {
     if (!canStream()) return false;

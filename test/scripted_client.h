@@ -39,6 +39,8 @@ struct ScriptedClient {
     bool withMetadata = false;   // ... and the metadata role
     bool withController = false; // ... and the controller role
     bool withGroup = false;      // ... and the group manager role (_yaacc_group@v1)
+    bool withVisualizer = false;     // ... and the visualizer role
+    bool visualizerSupport = true;   // ... with its support object (the buffer capacity)
     bool keepActivation = false; // connect() keeps the server/activate it read in lastActivate
     sp::Json lastActivate;
     bool allowUnpaired = false;
@@ -98,6 +100,10 @@ struct ScriptedClient {
         if (withMetadata) add("metadata@v1");
         if (withController) add("controller@v1");
         if (withGroup) add("_yaacc_group@v1");
+        if (withVisualizer) {
+            add("visualizer@v1");
+            if (visualizerSupport) support += ",\"visualizer@v1_support\":{\"buffer_capacity\":4096}";
+        }
         send("client/hello", "{\"name\":\"Scripted\",\"supported_roles\":[" + roles + "]" + support + ",\"supported_pair_methods\":" + methods +
                                  ",\"unpaired_access\":{\"enabled\":" + (allowUnpaired ? "true" : "false") + "}}");
         sp::Json activate;

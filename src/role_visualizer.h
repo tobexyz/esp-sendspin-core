@@ -26,6 +26,8 @@ public:
     /// What the display shows now.
     VizView view() { return stream_.view(ctx_ != nullptr ? ctx_->serverNowMicros() : 0); }
     VizStream& stream() { return stream_; }
+    /// What the client asks for; after a change {@link Session#sendState} tells the server.
+    VizRequest& request() { return request_; }
 
 private:
     VizRequest request_;

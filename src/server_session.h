@@ -15,6 +15,7 @@
 #include "json.h"
 #include "noise.h"
 #include "role_player.h"
+#include "visualizer.h"
 #include "session.h"
 
 namespace sp {
@@ -49,6 +50,8 @@ struct ServerSessionConfig {
     bool serveMetadata = false;
     /// A client that lists _yaacc_group@v1 gets the group manager role once a state is set (see ServerSession::setGroupState).
     bool serveGroup = false;
+    /// A client that lists visualizer@v1 gets the role: what it asks for is in ServerSession::visualizerState, the stream is driven with startVisualizer and the frames.
+    bool serveVisualizer = false;
     /// The group this client is part of, as group/update tells it: 32 random bytes in base64url (43 characters) and a name of at most 64 bytes.
     std::string groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     std::string groupName = "Sendspin";
@@ -77,6 +80,8 @@ struct ClientInfo {
     bool hasController = false;
     bool hasMetadata = false;
     bool hasGroup = false;  // _yaacc_group@v1
+    bool hasVisualizer = false;
+    uint32_t vizBufferCapacity = 0;  // visualizer@v1_support.buffer_capacity: the most bytes of frames that may be outstanding
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
     uint32_t bufferCapacity = 0;         // player@v1_support.buffer_capacity: the most bytes of chunks that may be outstanding
     bool hasRole(const char* id) const;
@@ -142,6 +147,8 @@ public:
     virtual void onClosed(const std::string& reason) {}
     /// A controller client sent a command that is in the supported commands and well formed (others are ignored, as the specification demands).
     virtual void onControllerCommand(const ControllerCommand& command) {}
+    /// A client with the visualizer role sent a client/state with the object of the role, or changed its availability.
+    virtual void onVisualizerState(const VizClientState& state) {}
     /// A client with the group manager role sent a command that is in the supported commands of the latest state and well formed (others are ignored).
     virtual void onGroupCommand(const GroupCommand& command) {}
     /// A pairing finished: the owner persists the long-term PSK with the client id and drops the approval of the client (the session confirms to the client after this call).
@@ -243,6 +250,25 @@ public:
     /// of the role (see validateGroupState)
     bool setGroupState(const GroupManagerState& state);
 
+    // ---- the visualizer role
+
+    bool visualizerActive() const { return vizActive_; }
+    /// What the client asked for and whether it is available (the last client/state with the object of the role).
+    const VizClientState& visualizerState() const { return viz_; }
+    bool visualizerStreaming() const { return vizStreaming_; }
+    /// stream/start for the role: starts the stream, or, while one runs, updates it in place (what the client asked changed). @return false (nothing sent) if the session is
+    /// not active, the role is not active or the configuration has no type
+    bool startVisualizer(const VizServerConfig& config);
+    /// One frame: the type (16 to 20) and its body (the timestamp, then the data, see the viz...Body functions), heard at {@code timestampMicros}. @return false (nothing
+    /// sent) if there is no stream, the frame is already past, or it would put more bytes outstanding than the buffer of the client holds
+    bool sendVisualizerFrame(uint8_t type, int64_t timestampMicros, const std::vector<uint8_t>& body);
+    /// The bytes of frames (with their type byte) that the client holds: those whose timestamp is still ahead.
+    uint32_t visualizerOutstandingBytes();
+    /// stream/clear for the role: the client drops what it holds.
+    void clearVisualizer();
+    /// stream/end for the role.
+    void endVisualizer();
+
     // ---- the group
 
     /// The state of the group of this client: group/update is sent after the activation and whenever it changes.
@@ -302,6 +328,13 @@ private:
     void sendMessage(int id, const uint8_t* body, size_t len);
     void sendJson(const std::string& json);
     bool canStream() const;
+    bool canViz() const;
+
+    bool servesVisualizer_ = false;
+    bool vizActive_ = false;
+    bool vizStreaming_ = false;
+    VizClientState viz_;
+    std::deque<std::pair<int64_t, uint32_t>> vizOutstanding_;  // timestamp and size of the frames that the client holds
 
     ServerSessionConfig cfg_;
     SessionHooks& hooks_;

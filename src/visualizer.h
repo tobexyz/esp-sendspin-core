@@ -46,6 +46,53 @@ Json vizStateObject(const VizRequest& request);
 /// The {@code visualizer} object of a stream/start payload. @return 1 if read, 0 if the payload has none, -1 if it is malformed (a protocol error)
 int vizParseStreamStart(const Json& payload, VizConfig& out);
 
+// ---- the server side of the role
+
+/// What a client with the role is sent: the types the server can make out of what the client asked for (never {@code beat}: there is no tempo tracker), the rate and
+/// the spectrum.
+struct VizServerConfig {
+    bool loudness = false, fPeak = false, spectrum = false, peak = false;
+    int rateMax = 0;
+    int bins = 0;
+    std::string scale;
+    int fMin = 0, fMax = 0;
+    bool operator==(const VizServerConfig& o) const {
+        return loudness == o.loudness && fPeak == o.fPeak && spectrum == o.spectrum && peak == o.peak && rateMax == o.rateMax && bins == o.bins && scale == o.scale &&
+               fMin == o.fMin && fMax == o.fMax;
+    }
+    bool any() const { return loudness || fPeak || spectrum || peak; }
+};
+
+/// The most frames a second of a periodic type: one set of frames per chunk of 20 ms at most.
+constexpr int kVizMaxRate = 50;
+/// The most display bins of the spectrum that a server makes (the specification lets a server bound it, at least 256).
+constexpr int kVizMaxBins = 256;
+
+/// What a client with the role told the server (the {@code visualizer} object and {@code available} of client/state).
+struct VizClientState {
+    bool known = false;  // a visualizer object has arrived
+    bool available = false;
+    VizRequest request;
+};
+
+/// The {@code visualizer} object of a client/state as the server reads it. @return 1 if read, 0 if the state has none, -1 if it is malformed (a protocol error): no integer
+/// {@code rate_max} of at least 1, types that are no list of strings, the {@code spectrum} type without its object, a bin count below 1, an unknown scale, an
+/// {@code f_min} that is negative or not below {@code f_max}
+int vizParseRequest(const Json& state, VizRequest& out);
+
+/// The configuration the server makes of a request: the types it can stream, at most {@link kVizMaxRate} frames a second ({@code 50 / ceil(50 / rate_max)}: a frame every
+/// whole number of chunks), the spectrum if it has at most {@link kVizMaxBins} bins. @return false if nothing is left to stream
+bool vizDeriveConfig(const VizRequest& asked, VizServerConfig& out);
+
+/// The {@code visualizer} object of the {@code stream/start} of the server.
+Json vizServerStreamObject(const VizServerConfig& config);
+
+/// The bodies of the binary frames (the bytes after the type byte): the timestamp, then the data.
+std::vector<uint8_t> vizLoudnessBody(int64_t ts, int level);
+std::vector<uint8_t> vizFPeakBody(int64_t ts, int frequency, int amplitude);
+std::vector<uint8_t> vizSpectrumBody(int64_t ts, const std::vector<uint16_t>& bins);
+std::vector<uint8_t> vizPeakBody(int64_t ts, int strength);
+
 /// What the display shows at one moment.
 struct VizView {
     bool active = false;

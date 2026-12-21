@@ -67,6 +67,121 @@ int vizParseStreamStart(const Json& payload, VizConfig& out) {
     return 1;
 }
 
+int vizParseRequest(const Json& state, VizRequest& out) {
+    const Json* o = state.get("visualizer");
+    if (o == nullptr) return 0;
+    if (!o->isObject()) return -1;
+    const Json* types = o->get("types");
+    if (types == nullptr || !types->isArray() || types->size() > 32) return -1;
+    VizRequest r;
+    r.loudness = r.spectrum = r.peak = r.fPeak = false;
+    for (size_t i = 0; i < types->size(); i++) {
+        if (!types->at(i).isString()) return -1;
+        const std::string& t = types->at(i).asString();
+        if (t == "loudness") r.loudness = true;
+        else if (t == "f_peak") r.fPeak = true;
+        else if (t == "spectrum") r.spectrum = true;
+        else if (t == "peak") r.peak = true;  // beat and the types that are not known are left out: a server ignores them
+    }
+    int64_t v;
+    if (!intIn(o->get("rate_max"), 1, 1000000, v)) return -1;
+    r.rateMax = (int)v;
+    const Json* s = o->get("spectrum");
+    if (s != nullptr) {
+        if (!s->isObject()) return -1;
+        if (!intIn(s->get("n_disp_bins"), 1, 0x7FFFFFFF, v)) return -1;
+        r.bins = (int)v;
+        const Json* scale = s->get("scale");
+        if (scale == nullptr || !scale->isString() || scale->asString().size() > 8) return -1;
+        r.scale = scale->asString();
+        if (r.scale != "mel" && r.scale != "log" && r.scale != "lin") return -1;
+        if (!intIn(s->get("f_min"), 0, 1000000, v)) return -1;
+        r.fMin = (int)v;
+        if (!intIn(s->get("f_max"), 0, 1000000, v)) return -1;
+        r.fMax = (int)v;
+        if (r.fMin >= r.fMax) return -1;
+    } else if (r.spectrum) {
+        return -1;  // the type needs its configuration
+    }
+    out = r;
+    return 1;
+}
+
+bool vizDeriveConfig(const VizRequest& asked, VizServerConfig& out) {
+    VizServerConfig c;
+    c.loudness = asked.loudness;
+    c.fPeak = asked.fPeak;
+    c.peak = asked.peak;
+    if (asked.spectrum && asked.bins >= 1 && asked.bins <= kVizMaxBins) {  // a spectrum that is too fine is left out, as the specification says
+        c.spectrum = true;
+        c.bins = asked.bins;
+        c.scale = asked.scale;
+        c.fMin = asked.fMin;
+        c.fMax = asked.fMax;
+    }
+    if (!c.any()) return false;
+    int rate = asked.rateMax < 1 ? 1 : asked.rateMax;
+    int period = (kVizMaxRate + rate - 1) / rate;
+    c.rateMax = kVizMaxRate / period;
+    out = c;
+    return true;
+}
+
+Json vizServerStreamObject(const VizServerConfig& c) {
+    Json types = Json::array();
+    if (c.loudness) types.push(Json::string("loudness"));
+    if (c.fPeak) types.push(Json::string("f_peak"));
+    if (c.spectrum) types.push(Json::string("spectrum"));
+    if (c.peak) types.push(Json::string("peak"));
+    Json o = Json::object();
+    o.set("types", types);
+    o.set("rate_max", Json::integer(c.rateMax));
+    if (c.spectrum) {
+        Json s = Json::object();
+        s.set("n_disp_bins", Json::integer(c.bins));
+        s.set("scale", Json::string(c.scale));
+        s.set("f_min", Json::integer(c.fMin));
+        s.set("f_max", Json::integer(c.fMax));
+        o.set("spectrum", s);
+    }
+    return o;
+}
+
+namespace {
+void putBe(std::vector<uint8_t>& out, uint64_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; i--) out.push_back((uint8_t)(v >> (8 * i)));
+}
+}  // namespace
+
+std::vector<uint8_t> vizLoudnessBody(int64_t ts, int level) {
+    std::vector<uint8_t> b;
+    putBe(b, (uint64_t)ts, 8);
+    putBe(b, (uint16_t)level, 2);
+    return b;
+}
+
+std::vector<uint8_t> vizFPeakBody(int64_t ts, int frequency, int amplitude) {
+    std::vector<uint8_t> b;
+    putBe(b, (uint64_t)ts, 8);
+    putBe(b, (uint16_t)frequency, 2);
+    putBe(b, (uint16_t)amplitude, 2);
+    return b;
+}
+
+std::vector<uint8_t> vizSpectrumBody(int64_t ts, const std::vector<uint16_t>& bins) {
+    std::vector<uint8_t> b;
+    putBe(b, (uint64_t)ts, 8);
+    for (uint16_t v : bins) putBe(b, v, 2);
+    return b;
+}
+
+std::vector<uint8_t> vizPeakBody(int64_t ts, int strength) {
+    std::vector<uint8_t> b;
+    putBe(b, (uint64_t)ts, 8);
+    b.push_back((uint8_t)(strength < 0 ? 0 : strength > 255 ? 255 : strength));
+    return b;
+}
+
 void VizStream::resetShown() {
     loudness_ = -1;
     spectrum_.clear();

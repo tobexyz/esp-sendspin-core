@@ -38,6 +38,7 @@ struct ScriptedClient {
     bool withPlayer = true;      // client/hello lists the player role (with its support object)
     bool withMetadata = false;   // ... and the metadata role
     bool withController = false; // ... and the controller role
+    bool withGroup = false;      // ... and the group manager role (_yaacc_group@v1)
     bool keepActivation = false; // connect() keeps the server/activate it read in lastActivate
     sp::Json lastActivate;
     bool allowUnpaired = false;
@@ -96,6 +97,7 @@ struct ScriptedClient {
         }
         if (withMetadata) add("metadata@v1");
         if (withController) add("controller@v1");
+        if (withGroup) add("_yaacc_group@v1");
         send("client/hello", "{\"name\":\"Scripted\",\"supported_roles\":[" + roles + "]" + support + ",\"supported_pair_methods\":" + methods +
                                  ",\"unpaired_access\":{\"enabled\":" + (allowUnpaired ? "true" : "false") + "}}");
         sp::Json activate;

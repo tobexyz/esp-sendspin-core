@@ -303,6 +303,7 @@ void ServerSession::onClientHello(const Json& payload) {
     client_.hasPlayer = client_.hasRole("player@v1");
     client_.hasController = client_.hasRole("controller@v1");
     client_.hasMetadata = client_.hasRole("metadata@v1");
+    client_.hasGroup = client_.hasRole(kGroupRole);
     const Json* support = payload.get("player@v1_support");
     if (client_.hasPlayer && support != nullptr && support->isObject()) {
         const Json* formats = support->get("supported_formats");
@@ -331,11 +332,13 @@ void ServerSession::onClientHello(const Json& payload) {
     bool player = cfg_.servePlayer && client_.hasPlayer && !client_.formats.empty() && client_.bufferCapacity > 0;
     bool controller = cfg_.serveController && client_.hasController;
     bool metadata = cfg_.serveMetadata && client_.hasMetadata;
-    if (!player && !controller && !metadata) return close("no role to serve");
+    bool group = cfg_.serveGroup && client_.hasGroup && groupStateSet_;
+    if (!player && !controller && !metadata && !group) return close("no role to serve");
     if (!player) client_.hasPlayer = false;  // not served: streams are not started on this connection
     servesPlayer_ = player;
     servesController_ = controller;
     servesMetadata_ = metadata;
+    servesGroup_ = group;
     activated_ = false;
     if (mismatch_) return holdConnection(Hold::CredentialMismatch);
     if (psk_ == PskKind::Pairing) {
@@ -360,11 +363,14 @@ void ServerSession::activateRoles() {
     if (servesPlayer_) active.push(Json::string("player@v1"));
     if (servesController_) active.push(Json::string("controller@v1"));
     if (servesMetadata_) active.push(Json::string("metadata@v1"));
+    if (servesGroup_) active.push(Json::string(kGroupRole));
     activate.set("active_roles", active);
     activated_ = true;
     controllerActive_ = servesController_;
     metadataActive_ = servesMetadata_;
     metadataSent_ = false;
+    groupActive_ = servesGroup_;
+    groupStateSent_ = false;
     hold_ = Hold::None;
     pairState_ = PairState::None;
     phase_ = Active;
@@ -375,6 +381,7 @@ void ServerSession::activateRoles() {
     sendGroupUpdate();
     if (controllerActive_) sendControllerState();
     if (metadataActive_) sendMetadata();
+    if (groupActive_) sendGroupState();
     if (listener_ != nullptr) listener_->onReady();
 }
 
@@ -388,6 +395,7 @@ void ServerSession::holdConnection(Hold reason) {
     activated_ = false;
     controllerActive_ = false;
     metadataActive_ = false;
+    groupActive_ = false;
     phase_ = Held;
     sendJson(message("server/activate", activate).dump());
     if (listener_ != nullptr) listener_->onHeld(reason);
@@ -431,6 +439,7 @@ bool ServerSession::pairWithToken(const uint8_t clientKey[32], const uint8_t pai
         activated_ = false;
         controllerActive_ = false;
         metadataActive_ = false;
+        groupActive_ = false;
         phase_ = Held;
     }
     hold_ = Hold::None;
@@ -451,6 +460,7 @@ bool ServerSession::pairWithStaticCode() {
         activated_ = false;
         controllerActive_ = false;
         metadataActive_ = false;
+        groupActive_ = false;
         phase_ = Held;
     }
     enteredCode_.clear();
@@ -703,6 +713,8 @@ void ServerSession::onClientTime(const Json& payload) {
 }
 
 void ServerSession::onClientCommand(const Json& payload) {
+    const Json* g = payload.get(kGroupKey);
+    if (g != nullptr && groupActive_) onGroupCommandMessage(*g);
     const Json* c = payload.get("controller");
     if (c == nullptr || !controllerActive_ || !c->isObject()) return;
     const Json* name = c->get("command");
@@ -730,6 +742,28 @@ void ServerSession::onClientCommand(const Json& payload) {
         cmd.offsetMs = o->asInt();
     }
     if (listener_ != nullptr) listener_->onControllerCommand(cmd);
+}
+
+void ServerSession::onGroupCommandMessage(const Json& object) {
+    GroupCommand command;
+    if (!parseGroupCommand(object, groupState_, command)) return;  // not offered, or a field is missing or invalid: ignored
+    if (listener_ != nullptr) listener_->onGroupCommand(command);
+}
+
+bool ServerSession::setGroupState(const GroupManagerState& state) {
+    if (!validateGroupState(state).empty()) return false;
+    if (groupStateSet_ && state == groupState_) return true;
+    groupState_ = state;
+    groupStateSet_ = true;
+    if (groupActive_ && phase_ == Active) sendGroupState();
+    return true;
+}
+
+void ServerSession::sendGroupState() {
+    Json state = Json::object();
+    state.set(kGroupKey, groupStateToJson(groupState_));
+    sendJson(message("server/state", state).dump());
+    groupStateSent_ = true;
 }
 
 void ServerSession::setControllerState(const ControllerState& state) {

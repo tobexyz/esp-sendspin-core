@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cpace.h"
+#include "group_role.h"
 #include "json.h"
 #include "noise.h"
 #include "role_player.h"
@@ -46,6 +47,8 @@ struct ServerSessionConfig {
     bool serveController = false;
     /// A client that lists the metadata role gets it: server/state with the title, artist ... of the track that plays (see ServerSession::setMetadata).
     bool serveMetadata = false;
+    /// A client that lists _yaacc_group@v1 gets the group manager role once a state is set (see ServerSession::setGroupState).
+    bool serveGroup = false;
     /// The group this client is part of, as group/update tells it: 32 random bytes in base64url (43 characters) and a name of at most 64 bytes.
     std::string groupId = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     std::string groupName = "Sendspin";
@@ -73,6 +76,7 @@ struct ClientInfo {
     bool hasPlayer = false;
     bool hasController = false;
     bool hasMetadata = false;
+    bool hasGroup = false;  // _yaacc_group@v1
     std::vector<OfferedFormat> formats;  // player@v1_support.supported_formats, in the order of the client (its preference first)
     uint32_t bufferCapacity = 0;         // player@v1_support.buffer_capacity: the most bytes of chunks that may be outstanding
     bool hasRole(const char* id) const;
@@ -138,6 +142,8 @@ public:
     virtual void onClosed(const std::string& reason) {}
     /// A controller client sent a command that is in the supported commands and well formed (others are ignored, as the specification demands).
     virtual void onControllerCommand(const ControllerCommand& command) {}
+    /// A client with the group manager role sent a command that is in the supported commands of the latest state and well formed (others are ignored).
+    virtual void onGroupCommand(const GroupCommand& command) {}
     /// A pairing finished: the owner persists the long-term PSK with the client id and drops the approval of the client (the session confirms to the client after this call).
     virtual void onPaired(const std::string& clientId, const uint8_t longTermPsk[32]) {}
     /// The server unpaired the client (unpair()): the owner removes the record.
@@ -229,6 +235,14 @@ public:
     /// connection is active the value is kept.
     void setMetadata(const TrackMetadata& metadata);
 
+    // ---- the group manager role (_yaacc_group@v1)
+
+    bool groupActive() const { return groupActive_; }
+    /// The state of the groups of the server for clients with the role. The role is activated only for a connection that is opened after a valid state was set (a role is
+    /// not activated before its state can be given); while active, a changed state is sent and the same one is not. @return false (state kept as it was) if it breaks a rule
+    /// of the role (see validateGroupState)
+    bool setGroupState(const GroupManagerState& state);
+
     // ---- the group
 
     /// The state of the group of this client: group/update is sent after the activation and whenever it changes.
@@ -262,6 +276,8 @@ private:
     void onClientCommand(const Json& payload);
     void sendControllerState();
     void sendMetadata();
+    void sendGroupState();
+    void onGroupCommandMessage(const Json& object);
     void onClientHelloDone();
     void activateRoles();
     void holdConnection(Hold reason);
@@ -330,6 +346,11 @@ private:
     bool controllerActive_;
     ControllerState controllerState_;
     bool controllerStateSent_;
+    bool servesGroup_ = false;
+    bool groupActive_ = false;
+    bool groupStateSet_ = false;
+    bool groupStateSent_ = false;
+    GroupManagerState groupState_;
     bool servesMetadata_ = false;
     bool metadataActive_ = false;
     bool metadataSent_ = false;

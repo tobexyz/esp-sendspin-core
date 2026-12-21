@@ -15,6 +15,7 @@ file(GLOB TEST_SRC ${CMAKE_SOURCE_DIR}/test/*.cpp)
 add_executable(unit_tests ${TEST_SRC})
 target_link_libraries(unit_tests sendspin_core)
 target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/test)
+target_compile_definitions(unit_tests PRIVATE GROUP_EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/test/vectors/group-role")
 
 enable_testing()
 add_test(NAME unit_tests COMMAND unit_tests)

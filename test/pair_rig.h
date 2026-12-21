@@ -67,6 +67,8 @@ struct Listener : sp::ServerSessionListener {
     uint8_t pairedPsk[32] = {0};
     Creds* creds = nullptr;
     sp::PlayerState last;
+    std::vector<sp::GroupCommand> groupCommands;
+    void onGroupCommand(const sp::GroupCommand& c) override { groupCommands.push_back(c); }
     void onReady() override { ready++; }
     void onPlayerState(const sp::PlayerState& s) override {
         states++;

@@ -1,0 +1,3 @@
+Copies of examples/group of https://github.com/tobexyz/yaacc-roles-for-sendspin at commit fc254212b7f4716a231958ae04a6fbc196722911 (branch feat/group-role).
+The tests read every file: the valid ones must round-trip through the code, the invalid ones must be refused for the reason they name.
+Update by copying the files again and changing the commit here.

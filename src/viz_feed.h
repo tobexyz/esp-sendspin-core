@@ -15,6 +15,14 @@
 
 namespace sp {
 
+/// The lock of the owner (a no-op where there is one task).
+class VizLock {
+public:
+    virtual ~VizLock() {}
+    virtual void lock() = 0;
+    virtual void unlock() = 0;
+};
+
 /// Where the messages go: the connection (see SessionVizOut), or a recording sink in the tests.
 class VizOut {
 public:
@@ -50,6 +58,12 @@ public:
     /// The most frames that wait for the connection; more are dropped.
     static constexpr size_t kQueueLimit = 64;
 
+    /// The lock that guards the state shared by {@link #pump} and {@link #frames} (null: none). It is held for short sections only: nothing is written to the connection
+    /// while it is held.
+    void setLock(VizLock* lock) { lock_ = lock; }
+    /// The connection ended: the stream is forgotten without a message.
+    void reset();
+
     /// The task of the connection, every few milliseconds: looks at what the client wants and whether the group plays, starts, updates, clears or ends the stream, and sends the
     /// frames that wait.
     void pump(VizOut& out, bool groupPlaying);
@@ -73,8 +87,19 @@ private:
         int64_t ts;
         std::vector<uint8_t> body;
     };
+    struct Hold {
+        explicit Hold(VizLock* l) : l_(l) {
+            if (l_ != nullptr) l_->lock();
+        }
+        ~Hold() {
+            if (l_ != nullptr) l_->unlock();
+        }
+        VizLock* l_;
+    };
     void push(uint8_t type, int64_t ts, std::vector<uint8_t> body);
     void stop();
+
+    VizLock* lock_ = nullptr;
 
     bool streaming_ = false;
     VizServerConfig config_;

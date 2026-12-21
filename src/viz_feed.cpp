@@ -14,7 +14,13 @@ void VizFeed::stop() {
     clearPending_ = false;
 }
 
+void VizFeed::reset() {
+    Hold h(lock_);
+    stop();
+}
+
 void VizFeed::audioJumped() {
+    Hold h(lock_);
     if (!streaming_) return;
     queue_.clear();
     clearPending_ = true;
@@ -23,44 +29,63 @@ void VizFeed::audioJumped() {
 
 void VizFeed::pump(VizOut& out, bool playing) {
     if (!out.active()) {
-        stop();  // a connection that has no role: nothing is sent into it
+        reset();  // a connection that has no role: nothing is sent into it
         return;
     }
-    const VizClientState& st = out.state();
+    // what to do is decided under the lock, done outside of it (a write to the socket may wait), and committed under it again
+    enum { None, Start, Update, End } action = None;
+    bool doClear = false;
     VizServerConfig wanted;
-    bool have = playing && st.known && st.available && vizDeriveConfig(st.request, wanted);
-    if (streaming_) {
-        if (!have) {
-            out.end();
-            stop();
-            return;
-        }
-        if (clearPending_) {
-            out.clear();
-            clearPending_ = false;
-        }
-        if (!(wanted == config_)) {
-            if (out.start(wanted)) {
-                config_ = wanted;
-                periodChunks_ = std::max(1, kVizMaxRate / std::max(1, wanted.rateMax));
+    {
+        VizClientState st = out.state();
+        Hold h(lock_);
+        bool have = playing && st.known && st.available && vizDeriveConfig(st.request, wanted);
+        if (streaming_) {
+            if (!have) {
+                action = End;
+                stop();
+            } else {
+                if (clearPending_) {
+                    doClear = true;
+                    clearPending_ = false;
+                }
+                if (!(wanted == config_)) action = Update;
             }
-        }
-    } else if (have) {
-        if (out.start(wanted)) {
-            streaming_ = true;
-            config_ = wanted;
-            periodChunks_ = std::max(1, kVizMaxRate / std::max(1, wanted.rateMax));
-            chunkCount_ = 0;
-            lastTs_ = INT64_MIN;
-            queue_.clear();
-            clearPending_ = false;
+        } else if (have) {
+            action = Start;
         }
     }
-    while (!queue_.empty()) {
-        Frame& f = queue_.front();
-        if (out.send(f.type, f.ts, f.body)) sent_++;
-        else dropped_++;  // past, or the buffer of the client is full: a frame is expendable
-        queue_.pop_front();
+    if (action == End) {
+        out.end();
+        return;
+    }
+    if (doClear) out.clear();
+    if (action == Start || action == Update) {
+        if (out.start(wanted)) {
+            Hold h(lock_);
+            config_ = wanted;
+            periodChunks_ = std::max(1, kVizMaxRate / std::max(1, wanted.rateMax));
+            if (action == Start) {
+                streaming_ = true;
+                chunkCount_ = 0;
+                lastTs_ = INT64_MIN;
+                queue_.clear();
+                clearPending_ = false;
+            }
+        }
+    }
+    for (;;) {
+        Frame f;
+        {
+            Hold h(lock_);
+            if (queue_.empty()) break;
+            f = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        bool ok = out.send(f.type, f.ts, f.body);  // not sent when it is past or the buffer of the client is full: a frame is expendable
+        Hold h(lock_);
+        if (ok) sent_++;
+        else dropped_++;
     }
 }
 
@@ -73,8 +98,10 @@ void VizFeed::push(uint8_t type, int64_t ts, std::vector<uint8_t> body) {
 }
 
 void VizFeed::frames(VizAnalyzer& an) {
-    if (!streaming_ || !an.ready()) return;
-    const VizServerConfig& c = config_;
+    if (!an.ready()) return;
+    Hold h(lock_);
+    if (!streaming_) return;
+    const VizServerConfig c = config_;
     bool due = (++chunkCount_ % periodChunks_) == 0;
     // (time, kind): 0 loudness, 1 f_peak, 2 spectrum, 3 peak
     struct Entry {

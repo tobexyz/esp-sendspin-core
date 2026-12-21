@@ -418,3 +418,76 @@ TEST(vizfeed_a_slow_rate_measures_the_loudness_over_the_period_and_its_frames_st
         CHECK(sp::VizAnalyzer::dbOfLevel(level) < -11.0);
     }
 }
+
+// ---- the lock: nothing is written to the connection while it is held (a slow socket must not hold up the task of the audio)
+
+namespace {
+struct CountingLock : sp::VizLock {
+    int held = 0;
+    int locks = 0;
+    void lock() override {
+        held++;
+        locks++;
+    }
+    void unlock() override { held--; }
+};
+struct LockedOut : Out {
+    CountingLock* lock = nullptr;
+    int violations = 0;
+    bool start(const sp::VizServerConfig& c) override {
+        if (lock->held) violations++;
+        return Out::start(c);
+    }
+    bool send(uint8_t t, int64_t ts, const std::vector<uint8_t>& b) override {
+        if (lock->held) violations++;
+        return Out::send(t, ts, b);
+    }
+    void clear() override {
+        if (lock->held) violations++;
+        Out::clear();
+    }
+    void end() override {
+        if (lock->held) violations++;
+        Out::end();
+    }
+};
+}  // namespace
+
+TEST(vizfeed_nothing_is_written_to_the_connection_while_the_lock_is_held_and_every_lock_is_released) {
+    CountingLock lock;
+    LockedOut o;
+    o.lock = &lock;
+    VizFeed f;
+    f.setLock(&lock);
+    Audio a(5000000);
+    ask(o, true, true, true, true, 50);
+    f.pump(o, true);
+    for (int i = 0; i < 10; i++) {
+        a.chunk(i % 3 ? 0.0 : 0.9);
+        f.frames(a.an);
+        f.pump(o, true);
+    }
+    f.audioJumped();
+    f.pump(o, true);
+    ask(o, true, true, true, true, 25, 16);  // an update in place
+    f.pump(o, true);
+    f.pump(o, false);                         // the end
+    CHECK(lock.locks > 10);
+    CHECK_EQ(lock.held, 0);
+    CHECK_EQ(o.violations, 0);
+    CHECK(o.count(sp::kVizLoudness) > 0);
+    CHECK_STR(o.calls.back(), "end");
+}
+
+TEST(vizfeed_reset_forgets_the_stream_without_a_message) {
+    Out o;
+    VizFeed f;
+    ask(o, true, false, false, false, 30);
+    f.pump(o, true);
+    CHECK(f.streaming());
+    f.reset();
+    CHECK(!f.streaming());
+    CHECK_EQ(o.calls.size(), (size_t)1);
+    f.pump(o, true);  // a new connection: the stream starts again
+    CHECK_EQ(o.calls.size(), (size_t)2);
+}

@@ -24,6 +24,8 @@ add_executable(noise_cli tools/noise_cli.cpp)
 target_link_libraries(noise_cli sendspin_core)
 add_executable(noise_initiator_cli tools/noise_initiator_cli.cpp)
 target_link_libraries(noise_initiator_cli sendspin_core)
+add_executable(flac_encode_cli tools/flac_encode_cli.cpp)
+target_link_libraries(flac_encode_cli sendspin_core)
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)

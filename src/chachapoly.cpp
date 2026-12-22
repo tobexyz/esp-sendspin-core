@@ -200,7 +200,7 @@ bool chachaPolyDecrypt(const uint8_t key[32], uint64_t counter, const uint8_t* a
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++) diff |= tag[i] ^ in[len + i];
     if (diff != 0) {
-        memset(out, 0, len);
+        if (len > 0) memset(out, 0, len);  // out is null for an empty message
         return false;
     }
     chachaXor(key, 1, nonce, in, len, out);

@@ -21,3 +21,15 @@ jobs:
           cmake --build build -j4
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: Tests with sanitizers and fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZE=ON
+          cmake --build build-san -j4 --target unit_tests
+      - name: Test (the fuzz tests run their seeded rounds; FUZZ_ROUNDS raises the number)
+        run: ./build-san/unit_tests

@@ -8,6 +8,8 @@ the client session with the roles of a device. It is used by the ESP32 firmware 
 
 > **Status.** On `feat/pairing` (on top of `feat/server-role`): **pairing** (the Pairing PSK method with the pairing token, long-term PSK records, the re-handshake, `server/unpair`, unpaired access with operator approval on the server side), both cipher suites (ChaChaPoly and AES-GCM, tested against the `noiseprotocol` package in both roles) and `server/error` for init failures. Code pairing (CPace) is not there yet; spec: `.claude/specs/2026-12-19-pairing/`.
 >
+> Fuzz tests (`test/test_fuzz.cpp`: JSON, WebSocket frames, the FLAC decoder and the encoder against it, the parsers of the roles, the analysis of the visualizer and its frames, the server session with every role on, the client session against a hostile server) run seeded rounds with the normal tests; `cmake -DSANITIZE=ON` builds with AddressSanitizer and UBSan, `FUZZ_ROUNDS=50` makes the rounds longer. A failure prints its seed.
+>
 > On `feat/flac-encoder`: a **FLAC encoder** (`sp::FlacEncoder`, the counterpart of the decoder: 16 bit, mono or stereo, one frame per chunk, fixed predictors, Rice partitions, the best of four channel codings). Tested by a round trip through the decoder and, with `tools/flac_encode_cli`, by ffmpeg (`ffmpeg -i out.flac -f s16le - | cmp - in.raw`).
 >
 > On `feat/server-role`: the Noise initiator and `ServerSession` (the server's end of one connection to a player: the handshake, the hello, the activation, the clock, the stream, the commands), tested against the client session. The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.

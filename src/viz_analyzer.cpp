@@ -128,7 +128,7 @@ void VizAnalyzer::reset() {
     kBlockHead_ = 0;
     memset(state_, 0, sizeof(state_));
     if (ring_ != nullptr) memset(ring_, 0, (size_t)fft_ * 2 * sizeof(int16_t));
-    lastPeakTotal_ = -(1L << 40);
+    lastPeakTotal_ = -((int64_t)1 << 40);
     peakOfFeed_ = 0;
 }
 
@@ -186,7 +186,7 @@ void VizAnalyzer::transform() {
     const int n = fft_;
     // the last n samples, windowed; the left channel in the real part and the right one in the imaginary part: one transform for both
     for (int i = 0; i < n; i++) {
-        long idx = total_ - n + i;
+        int64_t idx = total_ - n + i;
         float l = 0, r = 0;
         if (idx >= 0) {
             size_t at = (size_t)(idx % n);

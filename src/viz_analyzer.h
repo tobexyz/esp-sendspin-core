@@ -82,7 +82,7 @@ private:
     int16_t* ring_ = nullptr;  // the last fft samples, left and right interleaved
     double sumWindowSquares_ = 0;
 
-    long total_ = 0;  // the samples fed
+    int64_t total_ = 0;  // the samples fed (64 bit: a long has 32 bits on the board, which is 12 hours at 48 kHz)
     int64_t endMicros_ = 0;
     bool spectrumValid_ = false;
     int blockSamples_ = 1;
@@ -99,7 +99,7 @@ private:
     int kBlockHead_ = 0;
     float blockSum_ = 0, kBlockSum_ = 0;
     int blockFill_ = 0;
-    long lastPeakTotal_ = -(1L << 40);
+    int64_t lastPeakTotal_ = -((int64_t)1 << 40);  // long ago
     int peakOfFeed_ = 0;
 };
 

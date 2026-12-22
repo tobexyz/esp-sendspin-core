@@ -1,18 +1,28 @@
 # esp-sendspin-core
 
-*An ESP core library for Sendspin.* The client side of the Sendspin protocol for small devices (and, on the branch `feat/server-role`, the server side of a connection to a player), in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise), WebSocket, JSON, the clock of the server, and
-the client session with the roles of a device. It is used by the ESP32 firmware of the sister projects:
+*An ESP core library for Sendspin.* The Sendspin protocol for small devices, both ends of a connection, in portable C++17 with no Arduino or ESP-IDF include: the encrypted connection (Noise
+`KKpsk2`, both cipher suites), WebSocket, JSON, the clock, the client session with the roles of a device, and the server session with the roles it serves. It is used by the ESP32 firmware of the
+sister projects (through [esp-sendspin-device](https://github.com/tobexyz/esp-sendspin-device) and [esp-device-kit](https://github.com/tobexyz/esp-device-kit)):
 
-- [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
 - [esp-speaker](https://github.com/tobexyz/esp-speaker): the player (speaker) role.
+- [esp-musicvisualizer](https://github.com/tobexyz/esp-musicvisualizer): the visualizer role on an LED strip.
+- [esp-multiroom-server](https://github.com/tobexyz/esp-multiroom-server): a server that takes a stream from the network and plays it on the players.
 
-> **Status.** On `feat/pairing` (on top of `feat/server-role`): **pairing** (the Pairing PSK method with the pairing token, long-term PSK records, the re-handshake, `server/unpair`, unpaired access with operator approval on the server side), both cipher suites (ChaChaPoly and AES-GCM, tested against the `noiseprotocol` package in both roles) and `server/error` for init failures. Code pairing (CPace) is not there yet; spec: `.claude/specs/2026-12-19-pairing/`.
+> **Status.** The last tag is `v1.1.0` (the client side). The server side and everything below are on the branch `feat/visualizer-server`, which contains `main` and is 9 commits ahead of `v1.1.0`;
+> the firmware projects pin it by commit until the owner has tried it on the boards and tags it. **Nothing of the list below has been heard on a board yet** except where the sister projects say so.
 >
-> Fuzz tests (`test/test_fuzz.cpp`: JSON, WebSocket frames, the FLAC decoder and the encoder against it, the parsers of the roles, the analysis of the visualizer and its frames, the server session with every role on, the client session against a hostile server) run seeded rounds with the normal tests; `cmake -DSANITIZE=ON` builds with AddressSanitizer and UBSan, `FUZZ_ROUNDS=50` makes the rounds longer. A failure prints its seed.
->
-> On `feat/flac-encoder`: a **FLAC encoder** (`sp::FlacEncoder`, the counterpart of the decoder: 16 bit, mono or stereo, one frame per chunk, fixed predictors, Rice partitions, the best of four channel codings). Tested by a round trip through the decoder and, with `tools/flac_encode_cli`, by ffmpeg (`ffmpeg -i out.flac -f s16le - | cmp - in.raw`).
->
-> On `feat/server-role`: the Noise initiator and `ServerSession` (the server's end of one connection to a player: the handshake, the hello, the activation, the clock, the stream, the commands), tested against the client session. The session with the roles as plug-ins, the visualizer role, the player role with the sync controller, and a FLAC decoder. Both sister projects use it from the `main` branch.
+> - **Client session** (`Session`) with the roles as plug-ins: player (`role_player`, the sync controller `sync`, a FLAC decoder `flac`), visualizer (`role_visualizer`), metadata, and the custom group role.
+> - **Server session** (`ServerSession`): the Noise initiator and responder, the hello, activation, the clock, the stream, the commands; it serves the player role (PCM and FLAC, the codec follows the
+>   player's own list), the visualizer role (`VizAnalyzer`, `VizFeed`), the metadata role and the `_yaacc_group@v1` role (group manager, see
+>   [yaacc-roles-for-sendspin](https://github.com/tobexyz/yaacc-roles-for-sendspin)).
+> - **FLAC encoder** (`FlacEncoder`: 16 bit, mono or stereo, one frame per chunk, fixed predictors, Rice partitions, the best of four channel codings), tested by a round trip through the decoder and by
+>   ffmpeg (`tools/flac_encode_cli`).
+> - **Pairing**: the Pairing PSK method (token, long-term PSK records, the re-handshake, `server/unpair`, unpaired access with operator approval) and **code pairing** (CPace-X25519-SHA512, dynamic and
+>   static code; tested against the vectors of the draft).
+> - **Tests**: 403, among them fuzz tests (`test/test_fuzz.cpp`: JSON, WebSocket frames, the FLAC decoder and the encoder against it, the parsers of the roles, the analysis of the visualizer and its
+>   frames, the server session with every role on, the client session against a hostile server). They run seeded rounds with the normal tests; `cmake -DSANITIZE=ON` builds with AddressSanitizer and
+>   UBSan, `FUZZ_ROUNDS=50` makes the rounds longer. A failure prints its seed.
+> - Not there: Opus, a tempo tracker for the visualizer's `beat`, a player endpoint on the server side.
 
 ## License
 

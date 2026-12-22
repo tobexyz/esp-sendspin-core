@@ -338,3 +338,12 @@ TEST(viz_a_soft_rise_below_two_decibel_is_no_onset_and_a_stronger_one_is) {
     peakOfFeed(hard, sine(440, 0.3, 48000), 600);
     CHECK(peakOfFeed(hard, sine(440, 0.405, 48000), 200) > 0);   // 35 % more: 1.82
 }
+
+TEST(viz_the_values_do_not_drift_over_a_long_stream_in_single_precision) {
+    Rig r;
+    r.feed(sine(1000, 1.0, 48000), 60000);  // a minute
+    CHECK(fabs(r.an.loudnessDb(40000) + 3.01) < 0.12);
+    CHECK(abs(r.an.fPeak().frequency - 1000) <= 6);
+    std::vector<uint16_t> v = spectrumOf(r, 24, "lin", 0, 24000);
+    CHECK(fabs(sp::VizAnalyzer::dbOfLevel(v[(size_t)argmax(v)]) + 3.0) < 3.5);
+}

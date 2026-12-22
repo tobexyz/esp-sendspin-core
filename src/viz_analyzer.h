@@ -97,7 +97,7 @@ private:
     double kBlocks_[kMaxLoudBlocks] = {0};
     int kBlockCount_ = 0;
     int kBlockHead_ = 0;
-    double blockSum_ = 0, kBlockSum_ = 0;
+    float blockSum_ = 0, kBlockSum_ = 0;
     int blockFill_ = 0;
     long lastPeakTotal_ = -(1L << 40);
     int peakOfFeed_ = 0;

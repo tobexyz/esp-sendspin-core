@@ -79,7 +79,7 @@ uint16_t crc16(const uint8_t* d, size_t n) {
 }
 
 const int kMaxFixedOrder = 4;
-const int kMaxPartitionOrder = 8;
+const int kMaxPartitionOrder = 6;  // 64 partitions: 15 samples each at 960 frames; the work arrays are on the stack of the task of a link (768 bytes, not 3 KB)
 
 struct Plan {
     int kind = 1;       // 0 constant, 1 verbatim, 2 fixed predictor

@@ -146,6 +146,8 @@ float VizAnalyzer::kFilter(int ch, float x) {
 void VizAnalyzer::feed(int64_t timestampMicros, const int16_t* pcm, int frames) {
     peakOfFeed_ = 0;
     if (!ready_ || pcm == nullptr || frames <= 0) return;
+    // single precision in the loop over the samples: the ESP32-S3 has no double precision unit (a double operation is about 50 times slower); a block of 20 ms is at most
+    // 960 terms of at most 1, so the sums keep six digits
     const float scale = 1.0f / 32768.0f;
     for (int i = 0; i < frames; i++) {
         int16_t li = pcm[2 * i], ri = pcm[2 * i + 1];
@@ -155,10 +157,10 @@ void VizAnalyzer::feed(int64_t timestampMicros, const int16_t* pcm, int frames) 
         ring_[2 * at + 1] = ri;
         float kl = kFilter(0, l), kr = kFilter(1, r);
         total_++;
-        blockSum_ += 0.5 * ((double)l * l + (double)r * r);
-        kBlockSum_ += 0.5 * ((double)kl * kl + (double)kr * kr);
+        blockSum_ += 0.5f * (l * l + r * r);
+        kBlockSum_ += 0.5f * (kl * kl + kr * kr);
         if (++blockFill_ >= blockSamples_) {
-            blockDone(blockSum_ / blockFill_, kBlockSum_ / blockFill_);
+            blockDone((double)blockSum_ / blockFill_, (double)kBlockSum_ / blockFill_);
             blockSum_ = kBlockSum_ = 0;
             blockFill_ = 0;
         }
@@ -236,9 +238,9 @@ VizAnalyzer::FPeak VizAnalyzer::fPeak() {
     transform();
     int half = fft_ / 2;
     int best = -1;
-    double bestPower = 0;
+    float bestPower = 0;
     for (int k = 1; k < half; k++) {
-        double weighted = (double)power_[k] * aGain_[k];
+        float weighted = power_[k] * aGain_[k];
         if (weighted > bestPower) {
             bestPower = weighted;
             best = k;
@@ -282,18 +284,20 @@ void VizAnalyzer::spectrum(int bins, const std::string& scale, int fMinIn, int f
         edge = next;
         if (from >= nyquist) continue;  // entirely above what the audio holds
         to = std::min(to, nyquist);
-        double sum = 0;
+        // the loop over the transform bins in single precision (see feed): up to a thousand bins in all, for every frame
+        float sum = 0;
         int kFrom = std::max(0, (int)floor(from / spacing - 0.5));
         int kTo = std::min(half, (int)ceil(to / spacing + 0.5));
+        const float spacingF = (float)spacing, nyquistF = (float)nyquist, fromF = (float)from, toF = (float)to;
         for (int k = kFrom; k <= kTo; k++) {
-            double binLo = std::max(0.0, (k - 0.5) * spacing);
-            double binHi = std::min(nyquist, (k + 0.5) * spacing);
-            double width = binHi - binLo;
+            float binLo = std::max(0.0f, ((float)k - 0.5f) * spacingF);
+            float binHi = std::min(nyquistF, ((float)k + 0.5f) * spacingF);
+            float width = binHi - binLo;
             if (width <= 0) continue;
-            double overlap = std::min(binHi, to) - std::max(binLo, from);
-            if (overlap > 0) sum += (double)power_[k] * (overlap / width);
+            float overlap = std::min(binHi, toF) - std::max(binLo, fromF);
+            if (overlap > 0) sum += power_[k] * (overlap / width);
         }
-        out[(size_t)i] = sum <= 0 ? 0 : (uint16_t)level(10.0 * log10(sum));
+        out[(size_t)i] = sum <= 0 ? 0 : (uint16_t)level(10.0 * log10((double)sum));
     }
 }
 

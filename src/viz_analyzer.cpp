@@ -277,11 +277,19 @@ void VizAnalyzer::spectrum(int bins, const std::string& scale, int fMinIn, int f
     if (!(hi > lo)) return;
     double spacing = (double)rate_ / fft_;
     int half = fft_ / 2;
-    double edge = inverseScaleOf(scale, lo);
+    EdgeKey key;
+    key.bins = bins;
+    key.scale = scale;
+    key.fMin = fMinIn;
+    key.fMax = fMax;
+    if (!(key == edgeKey_) || edges_.size() != (size_t)bins + 1) {
+        edges_.resize((size_t)bins + 1);
+        edges_[0] = inverseScaleOf(scale, lo);
+        for (int i = 0; i < bins; i++) edges_[(size_t)i + 1] = inverseScaleOf(scale, lo + (i + 1) * (hi - lo) / bins);
+        edgeKey_ = key;
+    }
     for (int i = 0; i < bins; i++) {
-        double next = inverseScaleOf(scale, lo + (i + 1) * (hi - lo) / bins);
-        double from = edge, to = next;
-        edge = next;
+        double from = edges_[(size_t)i], to = edges_[(size_t)i + 1];
         if (from >= nyquist) continue;  // entirely above what the audio holds
         to = std::min(to, nyquist);
         // the loop over the transform bins in single precision (see feed): up to a thousand bins in all, for every frame
@@ -297,7 +305,8 @@ void VizAnalyzer::spectrum(int bins, const std::string& scale, int fMinIn, int f
             float overlap = std::min(binHi, toF) - std::max(binLo, fromF);
             if (overlap > 0) sum += power_[k] * (overlap / width);
         }
-        out[(size_t)i] = sum <= 0 ? 0 : (uint16_t)level(10.0 * log10((double)sum));
+        // one logarithm in single precision per bin (the one in double precision costs several microseconds on the board, a thousand of them per frame)
+        out[(size_t)i] = sum <= 0 ? 0 : (uint16_t)level((double)(10.0f * log10f(sum)));
     }
 }
 

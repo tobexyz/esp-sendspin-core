@@ -82,6 +82,15 @@ private:
     int16_t* ring_ = nullptr;  // the last fft samples, left and right interleaved
     double sumWindowSquares_ = 0;
 
+    // the edges of the bins of the last spectrum request, in Hz: they depend on the request only, so the powers and logarithms that make them are not repeated for every frame
+    struct EdgeKey {
+        int bins = -1;
+        std::string scale;
+        int fMin = 0, fMax = 0;
+        bool operator==(const EdgeKey& o) const { return bins == o.bins && scale == o.scale && fMin == o.fMin && fMax == o.fMax; }
+    } edgeKey_;
+    std::vector<double> edges_;
+
     int64_t total_ = 0;  // the samples fed (64 bit: a long has 32 bits on the board, which is 12 hours at 48 kHz)
     int64_t endMicros_ = 0;
     bool spectrumValid_ = false;

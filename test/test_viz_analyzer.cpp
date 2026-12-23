@@ -347,3 +347,30 @@ TEST(viz_the_values_do_not_drift_over_a_long_stream_in_single_precision) {
     std::vector<uint16_t> v = spectrumOf(r, 24, "lin", 0, 24000);
     CHECK(fabs(sp::VizAnalyzer::dbOfLevel(v[(size_t)argmax(v)]) + 3.0) < 3.5);
 }
+
+// ---- the edges of the bins are made once per request (the transcendental functions in double precision are slow on the board) and must not depend on the order of the requests
+
+TEST(viz_spectrum_gives_the_same_bins_whatever_was_asked_before) {
+    Rig fresh, mixed;
+    fresh.feed(sine(1000, 0.5, 48000), 300);
+    mixed.feed(sine(1000, 0.5, 48000), 300);
+    struct Ask {
+        int bins;
+        const char* scale;
+        int lo, hi;
+    };
+    const Ask a = {64, "mel", 20, 20000};
+    // every request that differs from a in one thing, asked just before a: the edges that it made must not be taken for those of a
+    const Ask others[] = {{32, "mel", 20, 20000}, {64, "log", 20, 20000}, {64, "linear", 20, 20000}, {64, "mel", 100, 20000}, {64, "mel", 20, 12000}};
+    std::vector<uint16_t> want = spectrumOf(fresh, a.bins, a.scale, a.lo, a.hi);
+    for (const Ask& b : others) {
+        std::vector<uint16_t> wantB = spectrumOf(fresh, b.bins, b.scale, b.lo, b.hi);
+        std::vector<uint16_t> gotB = spectrumOf(mixed, b.bins, b.scale, b.lo, b.hi);
+        std::vector<uint16_t> got = spectrumOf(mixed, a.bins, a.scale, a.lo, a.hi);
+        std::vector<uint16_t> again = spectrumOf(mixed, a.bins, a.scale, a.lo, a.hi);  // served from what the first made
+        CHECK(gotB == wantB);
+        CHECK(got == want);
+        CHECK(again == want);
+        CHECK(wantB != want);  // the requests do differ
+    }
+}

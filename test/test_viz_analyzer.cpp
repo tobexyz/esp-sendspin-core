@@ -374,3 +374,89 @@ TEST(viz_spectrum_gives_the_same_bins_whatever_was_asked_before) {
         CHECK(wantB != want);  // the requests do differ
     }
 }
+
+namespace {
+struct Result {
+    double loud;
+    sp::VizAnalyzer::FPeak peak;
+    std::vector<uint16_t> bins;
+    int onset;
+};
+
+/// The same audio (a chord with a change in level and some noise, 3 s, so that the ring of the transform wraps more than once) fed in chunks of {@code chunk} frames;
+/// the values after the last chunk (the audio is cut to a whole number of chunks of the largest size).
+Result analyse(int chunk, int frames) {
+    std::vector<float> work(sp::VizAnalyzer::workBytes(48000) / 4 + 4);
+    sp::VizAnalyzer an;
+    CHECK(an.init(48000, work.data(), work.size() * 4));
+    uint32_t x = 99;
+    int fed = 0;
+    int64_t t = 1000000;
+    std::vector<int16_t> pcm((size_t)chunk * 2);
+    while (fed + chunk <= frames) {
+        for (int i = 0; i < chunk; i++) {
+            long n = fed + i;
+            x = x * 1664525u + 1013904223u;
+            double env = n < 70000 ? 0.3 : 0.8;
+            double v = env * (0.5 * sin(2 * M_PI * 440.0 * n / 48000) + 0.3 * sin(2 * M_PI * 3000.0 * n / 48000)) + ((int)(x >> 24) - 128) / 8000.0;
+            pcm[(size_t)i * 2] = (int16_t)lrint(v * 32767.0);
+            pcm[(size_t)i * 2 + 1] = (int16_t)lrint(-0.7 * v * 32767.0);
+        }
+        an.feed(t, pcm.data(), chunk);
+        t += (int64_t)chunk * 1000000 / 48000;
+        fed += chunk;
+    }
+    Result r;
+    r.loud = an.loudnessDb(400000);
+    r.peak = an.fPeak();
+    an.spectrum(24, "log", 20, 16000, r.bins);
+    r.onset = an.peakStrength();
+    return r;
+}
+}  // namespace
+
+TEST(viz_the_values_do_not_depend_on_how_the_audio_is_cut_into_chunks) {
+    const int frames = 48000 * 3;  // a multiple of 960, 480, 1 and 120
+    Result a = analyse(960, frames);
+    for (int chunk : {480, 120, 1, 7 * 20, 4800}) {
+        int use = frames - frames % chunk;
+        if (use != frames) continue;  // only the sizes that end at the same sample
+        Result b = analyse(chunk, frames);
+        CHECK(a.loud == b.loud);
+        CHECK_EQ(a.peak.frequency, b.peak.frequency);
+        CHECK_EQ(a.peak.level, b.peak.level);
+        CHECK(a.bins == b.bins);
+    }
+    // the audio of the first half-second only (the ring of the transform is not full yet), then more than a ring: both agree with a chunk of one frame
+    Result s1 = analyse(960, 960 * 20), s2 = analyse(120, 960 * 20);
+    CHECK(s1.bins == s2.bins);
+    CHECK(s1.loud == s2.loud);
+    Result t1 = analyse(960, 960 * 2), t2 = analyse(160, 960 * 2);  // less than the 2048 frames of the transform: the older part counts as silence
+    CHECK(t1.bins == t2.bins);
+    bool any = false;
+    for (uint16_t v : t1.bins) any = any || v > 0;
+    CHECK(any);
+}
+
+TEST(viz_a_young_stream_is_analysed_as_if_the_older_part_of_the_window_were_silent_frames) {
+    // A: 1024 frames of a tone, nothing before them. B: 1024 frames of silence, then the same 1024 frames. The window of the transform is the same (A has no older audio, which counts as silence).
+    std::vector<int16_t> tone(1024 * 2), zeros(1024 * 2, 0);
+    for (int i = 0; i < 1024; i++) {
+        tone[(size_t)i * 2] = (int16_t)lrint(20000 * sin(2 * M_PI * 1500.0 * i / 48000) + (i == 0 ? 9000 : 0));
+        tone[(size_t)i * 2 + 1] = (int16_t)lrint(12000 * sin(2 * M_PI * 700.0 * i / 48000));
+    }
+    std::vector<float> workA(sp::VizAnalyzer::workBytes(48000) / 4 + 4), workB(workA.size());
+    sp::VizAnalyzer a, b;
+    CHECK(a.init(48000, workA.data(), workA.size() * 4));
+    CHECK(b.init(48000, workB.data(), workB.size() * 4));
+    a.feed(1000000, tone.data(), 1024);
+    b.feed(1000000, zeros.data(), 1024);
+    b.feed(1020000, tone.data(), 1024);
+    std::vector<uint16_t> binsA, binsB;
+    a.spectrum(24, "lin", 0, 24000, binsA);
+    b.spectrum(24, "lin", 0, 24000, binsB);
+    int sum = 0;
+    for (uint16_t v : binsA) sum += v;
+    CHECK(sum > 0);
+    CHECK(binsA == binsB);
+}

@@ -149,12 +149,14 @@ void VizAnalyzer::feed(int64_t timestampMicros, const int16_t* pcm, int frames) 
     // single precision in the loop over the samples: the ESP32-S3 has no double precision unit (a double operation is about 50 times slower); a block of 20 ms is at most
     // 960 terms of at most 1, so the sums keep six digits
     const float scale = 1.0f / 32768.0f;
+    // the place in the ring: one 64 bit division for the chunk, then counted up (a 64 bit division is a call of a function on the board, and it was made for every sample)
+    size_t at = (size_t)(total_ % fft_);
     for (int i = 0; i < frames; i++) {
         int16_t li = pcm[2 * i], ri = pcm[2 * i + 1];
         float l = li * scale, r = ri * scale;
-        size_t at = (size_t)(total_ % fft_);
         ring_[2 * at] = li;
         ring_[2 * at + 1] = ri;
+        if (++at == (size_t)fft_) at = 0;
         float kl = kFilter(0, l), kr = kFilter(1, r);
         total_++;
         blockSum_ += 0.5f * (l * l + r * r);
@@ -185,13 +187,15 @@ void VizAnalyzer::transform() {
     if (spectrumValid_ || !ready_) return;
     const int n = fft_;
     // the last n samples, windowed; the left channel in the real part and the right one in the imaginary part: one transform for both
+    const int64_t first = total_ - n;                       // the number of the oldest sample of the window (negative: the stream is younger than the window, the older part is silence)
+    const int silent = first < 0 ? (int)(-first) : 0;
+    size_t at = first >= 0 ? (size_t)(first % n) : 0;       // one division for the window, then counted up
     for (int i = 0; i < n; i++) {
-        int64_t idx = total_ - n + i;
         float l = 0, r = 0;
-        if (idx >= 0) {
-            size_t at = (size_t)(idx % n);
+        if (i >= silent) {
             l = ring_[2 * at] * (1.0f / 32768.0f);
             r = ring_[2 * at + 1] * (1.0f / 32768.0f);
+            if (++at == (size_t)n) at = 0;
         }
         float w = hann_[i];
         int j = bitRev_[i];

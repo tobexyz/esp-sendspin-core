@@ -66,93 +66,150 @@ void chachaXor(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12],
     }
 }
 
-// Poly1305 with 17 limbs of 8 bits (the code of TweetNaCl's crypto_onetimeauth, extended to be fed in pieces).
+// Poly1305 with 5 limbs of 26 bits (the method of poly1305-donna, 32 bit version: 25 multiplications for a block of 16 bytes). The first versions of this library used 17 limbs of 8 bits
+// (TweetNaCl): 289 multiplications for a block, which took the most time of all on the board (about 100 instructions for each byte of a chunk of audio).
 struct Poly1305 {
-    uint32_t r[17], h[17];
-    uint8_t pad[16];
+    uint32_t r[5], h[5], pad[4];
     uint8_t buf[16];
     size_t n;
 
     void init(const uint8_t key[32]) {
-        for (int j = 0; j < 17; j++) r[j] = h[j] = 0;
-        for (int j = 0; j < 16; j++) r[j] = key[j];
-        r[3] &= 15;
-        r[4] &= 252;
-        r[7] &= 15;
-        r[8] &= 252;
-        r[11] &= 15;
-        r[12] &= 252;
-        r[15] &= 15;
-        memcpy(pad, key + 16, 16);
+        r[0] = le32(key + 0) & 0x3ffffff;
+        r[1] = (le32(key + 3) >> 2) & 0x3ffff03;
+        r[2] = (le32(key + 6) >> 4) & 0x3ffc0ff;
+        r[3] = (le32(key + 9) >> 6) & 0x3f03fff;
+        r[4] = (le32(key + 12) >> 8) & 0x00fffff;
+        for (int i = 0; i < 5; i++) h[i] = 0;
+        for (int i = 0; i < 4; i++) pad[i] = le32(key + 16 + 4 * i);
         n = 0;
     }
 
-    static void add(uint32_t* h, const uint32_t* c) {
-        uint32_t u = 0;
-        for (int j = 0; j < 17; j++) {
-            u += h[j] + c[j];
-            h[j] = u & 255;
-            u >>= 8;
-        }
-    }
-
-    void block(const uint8_t* m, size_t len, bool full) {
-        uint32_t c[17], x[17];
-        for (int j = 0; j < 17; j++) c[j] = 0;
-        for (size_t j = 0; j < len; j++) c[j] = m[j];
-        c[len] = 1;
-        (void)full;
-        add(h, c);
-        for (int i = 0; i < 17; i++) {
-            x[i] = 0;
-            for (int j = 0; j < 17; j++) x[i] += h[j] * ((j <= i) ? r[i - j] : 320 * r[i + 17 - j]);
-        }
-        for (int i = 0; i < 17; i++) h[i] = x[i];
-        uint32_t u = 0;
-        for (int j = 0; j < 16; j++) {
-            u += h[j];
-            h[j] = u & 255;
-            u >>= 8;
-        }
-        u += h[16];
-        h[16] = u & 3;
-        u = 5 * (u >> 2);
-        for (int j = 0; j < 16; j++) {
-            u += h[j];
-            h[j] = u & 255;
-            u >>= 8;
-        }
-        u += h[16];
-        h[16] = u;
+    /// One block of 16 bytes; {@code hibit} is 1 << 24 for a full block (the bit 128 of the number) and 0 for the last, padded one (its 1 byte is in the data).
+    void block(const uint8_t* m, uint32_t hibit) {
+        const uint32_t r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4];
+        const uint32_t s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
+        uint32_t h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4];
+        h0 += le32(m + 0) & 0x3ffffff;
+        h1 += (le32(m + 3) >> 2) & 0x3ffffff;
+        h2 += (le32(m + 6) >> 4) & 0x3ffffff;
+        h3 += (le32(m + 9) >> 6) & 0x3ffffff;
+        h4 += (le32(m + 12) >> 8) | hibit;
+        uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+        uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+        uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+        uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+        uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+        uint32_t c = (uint32_t)(d0 >> 26);
+        h0 = (uint32_t)d0 & 0x3ffffff;
+        d1 += c;
+        c = (uint32_t)(d1 >> 26);
+        h1 = (uint32_t)d1 & 0x3ffffff;
+        d2 += c;
+        c = (uint32_t)(d2 >> 26);
+        h2 = (uint32_t)d2 & 0x3ffffff;
+        d3 += c;
+        c = (uint32_t)(d3 >> 26);
+        h3 = (uint32_t)d3 & 0x3ffffff;
+        d4 += c;
+        c = (uint32_t)(d4 >> 26);
+        h4 = (uint32_t)d4 & 0x3ffffff;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ffffff;
+        h1 += c;
+        h[0] = h0;
+        h[1] = h1;
+        h[2] = h2;
+        h[3] = h3;
+        h[4] = h4;
     }
 
     void update(const uint8_t* m, size_t len) {
         while (len > 0) {
+            if (n == 0 && len >= 16) {  // whole blocks straight from the data
+                block(m, 1u << 24);
+                m += 16;
+                len -= 16;
+                continue;
+            }
             size_t take = 16 - n < len ? 16 - n : len;
             memcpy(buf + n, m, take);
             n += take;
             m += take;
             len -= take;
             if (n == 16) {
-                block(buf, 16, true);
+                block(buf, 1u << 24);
                 n = 0;
             }
         }
     }
 
     void final(uint8_t out[16]) {
-        if (n > 0) block(buf, n, false);
-        static const uint32_t minusp[17] = {5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 252};
-        uint32_t g[17];
-        for (int j = 0; j < 17; j++) g[j] = h[j];
-        add(h, minusp);
-        uint32_t s = (uint32_t)(-(int32_t)(h[16] >> 7));
-        for (int j = 0; j < 17; j++) h[j] ^= s & (g[j] ^ h[j]);
-        uint32_t c[17];
-        for (int j = 0; j < 16; j++) c[j] = pad[j];
-        c[16] = 0;
-        add(h, c);
-        for (int j = 0; j < 16; j++) out[j] = (uint8_t)h[j];
+        if (n > 0) {
+            buf[n] = 1;
+            for (size_t i = n + 1; i < 16; i++) buf[i] = 0;
+            block(buf, 0);
+        }
+        uint32_t h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4];
+        // a full carry
+        uint32_t c = h1 >> 26;
+        h1 &= 0x3ffffff;
+        h2 += c;
+        c = h2 >> 26;
+        h2 &= 0x3ffffff;
+        h3 += c;
+        c = h3 >> 26;
+        h3 &= 0x3ffffff;
+        h4 += c;
+        c = h4 >> 26;
+        h4 &= 0x3ffffff;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ffffff;
+        h1 += c;
+        // h - p (p = 2^130 - 5), taken if it does not go below zero
+        uint32_t g0 = h0 + 5;
+        c = g0 >> 26;
+        g0 &= 0x3ffffff;
+        uint32_t g1 = h1 + c;
+        c = g1 >> 26;
+        g1 &= 0x3ffffff;
+        uint32_t g2 = h2 + c;
+        c = g2 >> 26;
+        g2 &= 0x3ffffff;
+        uint32_t g3 = h3 + c;
+        c = g3 >> 26;
+        g3 &= 0x3ffffff;
+        uint32_t g4 = h4 + c - (1u << 26);
+        uint32_t mask = (g4 >> 31) - 1;  // all ones if h >= p, else 0
+        g0 &= mask;
+        g1 &= mask;
+        g2 &= mask;
+        g3 &= mask;
+        g4 &= mask;
+        mask = ~mask;
+        h0 = (h0 & mask) | g0;
+        h1 = (h1 & mask) | g1;
+        h2 = (h2 & mask) | g2;
+        h3 = (h3 & mask) | g3;
+        h4 = (h4 & mask) | g4;
+        // the 130 bits into 4 words of 32, plus the pad (mod 2^128)
+        h0 = h0 | (h1 << 26);
+        h1 = (h1 >> 6) | (h2 << 20);
+        h2 = (h2 >> 12) | (h3 << 14);
+        h3 = (h3 >> 18) | (h4 << 8);
+        uint64_t f = (uint64_t)h0 + pad[0];
+        h0 = (uint32_t)f;
+        f = (uint64_t)h1 + pad[1] + (f >> 32);
+        h1 = (uint32_t)f;
+        f = (uint64_t)h2 + pad[2] + (f >> 32);
+        h2 = (uint32_t)f;
+        f = (uint64_t)h3 + pad[3] + (f >> 32);
+        h3 = (uint32_t)f;
+        putLe32(out, h0);
+        putLe32(out + 4, h1);
+        putLe32(out + 8, h2);
+        putLe32(out + 12, h3);
     }
 };
 
@@ -181,6 +238,13 @@ void nonceOf(uint64_t counter, uint8_t nonce[12]) {
 }
 
 }  // namespace
+
+void poly1305(const uint8_t key[32], const uint8_t* data, size_t len, uint8_t tag[16]) {
+    Poly1305 p;
+    p.init(key);
+    p.update(data, len);
+    p.final(tag);
+}
 
 void chachaPolyEncryptNonce(const uint8_t key[32], const uint8_t nonce[12], const uint8_t* ad, size_t adLen, const uint8_t* plain, size_t len, uint8_t* out) {
     chachaXor(key, 1, nonce, plain, len, out);

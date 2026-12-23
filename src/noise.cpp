@@ -70,10 +70,19 @@ void NoiseTransport::set(const uint8_t sendKey[32], const uint8_t recvKey[32], c
     ready_ = true;
 }
 
-std::vector<uint8_t> NoiseTransport::encrypt(const uint8_t* plain, size_t len) {
-    if (!ready_ || len > kMaxNoiseMessage - kTagLength) return {};
-    std::vector<uint8_t> out(len + kTagLength);
+bool NoiseTransport::encryptInto(const uint8_t* plain, size_t len, std::vector<uint8_t>& out) {
+    if (!ready_ || len > kMaxNoiseMessage - kTagLength) {
+        out.clear();
+        return false;
+    }
+    out.resize(len + kTagLength);
     aeadEncrypt(suite_, sendKey_, sendN_++, nullptr, 0, plain, len, out.data());
+    return true;
+}
+
+std::vector<uint8_t> NoiseTransport::encrypt(const uint8_t* plain, size_t len) {
+    std::vector<uint8_t> out;
+    encryptInto(plain, len, out);
     return out;
 }
 

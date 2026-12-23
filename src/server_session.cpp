@@ -102,16 +102,26 @@ void ServerSession::close(const char* reason) {
 
 void ServerSession::onDisconnected() { close("disconnected"); }
 
+void ServerSession::reserveSendBuffers() {
+    static const size_t kScratch = 4100;  // just above the threshold from which the board allocates in the PSRAM; enough for a chunk of 20 ms of CD audio (3.9 KB)
+    if (plain_.capacity() < kScratch) plain_.reserve(kScratch);
+    if (cipher_.capacity() < kScratch) cipher_.reserve(kScratch);
+}
+
 void ServerSession::sendMessage(int id, const uint8_t* body, size_t len) {
-    std::vector<uint8_t> plain(len + 1);
-    plain[0] = (uint8_t)id;
-    if (len) memcpy(plain.data() + 1, body, len);
-    std::vector<uint8_t> ct = transport_.encrypt(plain.data(), plain.size());
-    if (ct.empty()) {
+    reserveSendBuffers();
+    plain_.resize(len + 1);
+    plain_[0] = (uint8_t)id;
+    if (len) memcpy(plain_.data() + 1, body, len);
+    sendPlain(len + 1);
+}
+
+void ServerSession::sendPlain(size_t len) {
+    if (!transport_.encryptInto(plain_.data(), len, cipher_)) {
         close("encryption failed");
         return;
     }
-    hooks_.sendBinary(ct.data(), ct.size());
+    hooks_.sendBinary(cipher_.data(), cipher_.size());
 }
 
 void ServerSession::sendJson(const std::string& json) {
@@ -990,11 +1000,13 @@ bool ServerSession::sendChunk(int64_t timestampMicros, const uint8_t* audio, siz
     }
     int64_t ahead = timestampMicros - hooks_.nowMicros();
     uint32_t sendAhead = ahead <= 0 ? 0 : ahead > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint32_t)ahead;
-    std::vector<uint8_t> body(12 + len);
-    putBe64(body.data(), timestampMicros);
-    putBe32(body.data() + 8, sendAhead);
-    memcpy(body.data() + 12, audio, len);
-    sendMessage(kAudioChunkId, body.data(), body.size());
+    reserveSendBuffers();
+    plain_.resize(13 + len);  // the id, the 12 bytes of the header, the audio: built in place, no copy of the body
+    plain_[0] = (uint8_t)kAudioChunkId;
+    putBe64(plain_.data() + 1, timestampMicros);
+    putBe32(plain_.data() + 9, sendAhead);
+    memcpy(plain_.data() + 13, audio, len);
+    sendPlain(plain_.size());
     if (phase_ == Closed) return false;
     outstanding_.emplace_back(timestampMicros, (uint32_t)(kChunkHeader + len));
     stats_.chunks++;

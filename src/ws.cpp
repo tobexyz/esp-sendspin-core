@@ -97,40 +97,56 @@ WsAccept wsAccept(const std::string& request, const std::string& path) {
     return ok;
 }
 
+namespace {
+/// The header of a frame: the opcode, the length (and the flag for a masked frame), the mask. @return the number of bytes
+size_t wsHeader(uint8_t* h, uint8_t opcode, size_t len, const uint8_t* mask) {
+    uint8_t flag = mask != nullptr ? 0x80 : 0;
+    size_t n = 0;
+    h[n++] = (uint8_t)(0x80 | opcode);
+    if (len < 126) {
+        h[n++] = (uint8_t)(flag | len);
+    } else if (len <= 0xFFFF) {
+        h[n++] = (uint8_t)(flag | 126);
+        h[n++] = (uint8_t)(len >> 8);
+        h[n++] = (uint8_t)len;
+    } else {
+        h[n++] = (uint8_t)(flag | 127);
+        for (int i = 7; i >= 0; i--) h[n++] = (uint8_t)((uint64_t)len >> (8 * i));
+    }
+    if (mask != nullptr) {
+        memcpy(h + n, mask, 4);
+        n += 4;
+    }
+    return n;
+}
+}  // namespace
+
+void wsFrameInto(std::vector<uint8_t>& out, uint8_t opcode, const uint8_t* payload, size_t len) {
+    uint8_t h[14];
+    size_t n = wsHeader(h, opcode, len, nullptr);
+    out.resize(n + len);
+    memcpy(out.data(), h, n);
+    if (len > 0) memcpy(out.data() + n, payload, len);
+}
+
+void wsFrameMaskedInto(std::vector<uint8_t>& out, uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]) {
+    uint8_t h[14];
+    size_t n = wsHeader(h, opcode, len, mask);
+    out.resize(n + len);
+    memcpy(out.data(), h, n);
+    uint8_t* d = out.data() + n;
+    for (size_t i = 0; i < len; i++) d[i] = payload[i] ^ mask[i & 3];
+}
+
 std::vector<uint8_t> wsFrame(uint8_t opcode, const uint8_t* payload, size_t len) {
     std::vector<uint8_t> out;
-    out.reserve(len + 10);
-    out.push_back(0x80 | opcode);
-    if (len < 126) {
-        out.push_back((uint8_t)len);
-    } else if (len <= 0xFFFF) {
-        out.push_back(126);
-        out.push_back((uint8_t)(len >> 8));
-        out.push_back((uint8_t)len);
-    } else {
-        out.push_back(127);
-        for (int i = 7; i >= 0; i--) out.push_back((uint8_t)((uint64_t)len >> (8 * i)));
-    }
-    out.insert(out.end(), payload, payload + len);
+    wsFrameInto(out, opcode, payload, len);
     return out;
 }
 
 std::vector<uint8_t> wsFrameMasked(uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]) {
     std::vector<uint8_t> out;
-    out.reserve(len + 14);
-    out.push_back(0x80 | opcode);
-    if (len < 126) {
-        out.push_back((uint8_t)(0x80 | len));
-    } else if (len <= 0xFFFF) {
-        out.push_back(0x80 | 126);
-        out.push_back((uint8_t)(len >> 8));
-        out.push_back((uint8_t)len);
-    } else {
-        out.push_back(0x80 | 127);
-        for (int i = 7; i >= 0; i--) out.push_back((uint8_t)((uint64_t)len >> (8 * i)));
-    }
-    out.insert(out.end(), mask, mask + 4);
-    for (size_t i = 0; i < len; i++) out.push_back(payload[i] ^ mask[i & 3]);
+    wsFrameMaskedInto(out, opcode, payload, len, mask);
     return out;
 }
 

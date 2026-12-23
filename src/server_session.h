@@ -326,6 +326,9 @@ private:
     void failPairing(const char* reason);
     void sendGroupUpdate();
     void sendMessage(int id, const uint8_t* body, size_t len);
+    /// Encrypts and sends what is in plain_ (the id of the message, then its body: len bytes in all).
+    void sendPlain(size_t len);
+    void reserveSendBuffers();
     void sendJson(const std::string& json);
     bool canStream() const;
     bool canViz() const;
@@ -349,6 +352,9 @@ private:
     uint8_t clientStatic_[32];
     std::unique_ptr<NoiseInitiator> noise_;
     NoiseTransport transport_;
+    // the buffers of the send path, kept between the messages: a chunk of audio went through four new buffers of 4 KB each (held while the socket is busy), and on the board a block of more than 4096
+    // bytes is taken from the PSRAM, a smaller one from the scarce internal memory
+    std::vector<uint8_t> plain_, cipher_;
     ClientCredentials creds_;
     Suite suite_ = Suite::ChaChaPoly;  // the suite the client chose in client/init
     PskKind psk_ = PskKind::Sentinel;

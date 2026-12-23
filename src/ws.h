@@ -29,9 +29,12 @@ constexpr uint8_t kOpPong = 0xA;
 
 /// An unmasked frame, as a server sends it.
 std::vector<uint8_t> wsFrame(uint8_t opcode, const uint8_t* payload, size_t len);
+/// The same into a buffer that the caller keeps ({@code out} is replaced; no new memory when its capacity is enough).
+void wsFrameInto(std::vector<uint8_t>& out, uint8_t opcode, const uint8_t* payload, size_t len);
 
 /// A masked frame, as a client sends it (RFC 6455: every frame of a client is masked). @param mask 4 random bytes
 std::vector<uint8_t> wsFrameMasked(uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]);
+void wsFrameMaskedInto(std::vector<uint8_t>& out, uint8_t opcode, const uint8_t* payload, size_t len, const uint8_t mask[4]);
 
 // ---- the client side of the opening handshake (the Sendspin server dials the player in the mode the protocol recommends)
 

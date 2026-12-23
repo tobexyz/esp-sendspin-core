@@ -28,6 +28,8 @@ public:
     bool ready() const { return ready_; }
     /// @return ciphertext of the plaintext, len + 16 bytes; empty if too long
     std::vector<uint8_t> encrypt(const uint8_t* plain, size_t len);
+    /// The same into a buffer that the caller keeps (no new memory when its capacity is enough). @return false if the transport is not ready or the message too long ({@code out} is empty then)
+    bool encryptInto(const uint8_t* plain, size_t len, std::vector<uint8_t>& out);
     /// @return false if the message does not verify (a repeated or reordered one included) or is too long/short
     bool decrypt(const uint8_t* cipher, size_t len, std::vector<uint8_t>& plain);
     const uint8_t* handshakeHash() const { return hash_; }

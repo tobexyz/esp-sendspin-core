@@ -377,3 +377,14 @@ TEST(flac_encoder_music_like_signals_stay_close_to_the_size_of_the_exhaustive_se
         CHECK(bytes <= kReference[mode] + kReference[mode] * 3 / 100);
     }
 }
+
+TEST(flac_encoder_the_work_buffers_are_each_more_than_4096_bytes_so_that_they_are_not_in_the_internal_memory_of_the_board) {
+    for (int block : {16, 256, 960, 1024, 4096}) {
+        for (int ch : {1, 2}) {
+            sp::FlacEncoder enc;
+            CHECK(enc.init(48000, ch, block));
+            CHECK(enc.smallestWorkBufferBytes() > 4096);
+            CHECK(enc.smallestWorkBufferBytes() >= (size_t)block * sizeof(int32_t));  // and never less than the block needs
+        }
+    }
+}

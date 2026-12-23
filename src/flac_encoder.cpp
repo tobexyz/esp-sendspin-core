@@ -360,7 +360,14 @@ bool FlacEncoder::init(int sampleRate, int channels, int maxBlockSize) {
     channels_ = channels;
     maxBlock_ = maxBlockSize;
     frameNumber_ = 0;
-    for (int c = 0; c < channels; c++) sig_[c].assign((size_t)maxBlockSize, 0);
+    // At least 1030 values (4120 bytes) for each work buffer: on the board a block of more than 4096 bytes is taken from the PSRAM, a smaller one from the scarce internal memory (a block of
+    // 960 frames needs 3840 bytes for each of the three buffers: 11.5 KB of the internal memory for each encoder, that is for each player with FLAC)
+    const size_t keep = (size_t)maxBlockSize < 1030 ? 1030 : (size_t)maxBlockSize;
+    for (int c = 0; c < channels; c++) {
+        sig_[c].reserve(keep);
+        sig_[c].assign((size_t)maxBlockSize, 0);
+    }
+    res_.reserve(keep);
     res_.assign((size_t)maxBlockSize, 0);
     // "fLaC", then one metadata block: the last one, type STREAMINFO, 34 bytes
     header_.assign({'f', 'L', 'a', 'C', 0x80, 0, 0, 34});
@@ -374,6 +381,15 @@ bool FlacEncoder::init(int sampleRate, int channels, int maxBlockSize) {
     for (int i = 0; i < 8; i++) info[10 + i] = (uint8_t)(tail >> (56 - 8 * i));
     header_.insert(header_.end(), info, info + 34);
     return true;
+}
+
+size_t FlacEncoder::smallestWorkBufferBytes() const {
+    size_t smallest = res_.capacity() * sizeof(int32_t);
+    for (int c = 0; c < channels_; c++) {
+        size_t bytes = sig_[c].capacity() * sizeof(int32_t);
+        if (bytes < smallest) smallest = bytes;
+    }
+    return smallest;
 }
 
 int FlacEncoder::encode(const int16_t* pcm, int frames, std::vector<uint8_t>& out) {

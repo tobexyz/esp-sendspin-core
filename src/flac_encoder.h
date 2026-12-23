@@ -28,6 +28,10 @@ public:
     /// it to {@code out}. @return the number of bytes appended, 0 if the arguments are not valid ({@code out} is as it was then)
     int encode(const int16_t* pcm, int frames, std::vector<uint8_t>& out);
 
+    /// The size in bytes of the smallest of the three work buffers (they are made once, in {@link #init}). On the board a block of more than 4096 bytes is taken from the PSRAM, so each buffer is
+    /// at least 4100 bytes: the internal memory is scarce there.
+    size_t smallestWorkBufferBytes() const;
+
 private:
     int rate_ = 0;
     int channels_ = 0;

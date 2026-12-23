@@ -11,16 +11,21 @@ class BitWriter {
 public:
     explicit BitWriter(std::vector<uint8_t>& out) : out_(out) {}
 
-    /// The low {@code n} bits of {@code v}, 0 to 32 of them.
+    /// The low {@code n} bits of {@code v}, 0 to 32 of them. (A 32 bit accumulator: the chip has no 64 bit registers, a 64 bit shift is a call of a function. Up to 7 bits wait in it, so 24 new bits fit.)
     void put(uint32_t v, unsigned n) {
         if (n == 0) return;
-        acc_ = (acc_ << n) | (n == 32 ? v : (v & ((1u << n) - 1)));
+        if (n > 24) {
+            put(v >> 16, n - 16);
+            put(v & 0xFFFF, 16);
+            return;
+        }
+        acc_ = (acc_ << n) | (v & ((1u << n) - 1));
         bits_ += n;
         while (bits_ >= 8) {
             bits_ -= 8;
             out_.push_back((uint8_t)(acc_ >> bits_));
         }
-        acc_ &= (1ull << bits_) - 1;
+        acc_ &= (1u << bits_) - 1;
     }
 
     void putSigned(int32_t v, unsigned n) { put((uint32_t)v, n); }
@@ -40,7 +45,7 @@ public:
 
 private:
     std::vector<uint8_t>& out_;
-    uint64_t acc_ = 0;
+    uint32_t acc_ = 0;
     unsigned bits_ = 0;
 };
 
@@ -99,18 +104,37 @@ void residualOf(const int32_t* s, int n, int order, int32_t* r) {
 
 inline uint32_t fold(int32_t v) { return ((uint32_t)v << 1) ^ (uint32_t)(v >> 31); }
 
-/// The Rice parameter (up to {@code kmax}) that makes the {@code cnt} folded residuals with the sum {@code sum} the smallest; {@code bits} is their size.
+inline unsigned bitLength(uint32_t v) { return v == 0 ? 0 : 32 - (unsigned)__builtin_clz(v); }
+inline unsigned bitLength(uint64_t v) { return (v >> 32) != 0 ? 32 + bitLength((uint32_t)(v >> 32)) : bitLength((uint32_t)v); }
+
+/// The size in bits of {@code cnt} folded residuals with the sum {@code sum} at the Rice parameter {@code k}.
+inline uint64_t riceBits(uint64_t sum, uint32_t cnt, unsigned k) { return (uint64_t)cnt * (k + 1) + (sum >> k); }
+
+/// The Rice parameter (up to {@code kmax}) that makes the {@code cnt} folded residuals with the sum {@code sum} the smallest; {@code bits} is their size. The size is a convex function of the
+/// parameter: the search starts at the parameter that the mean suggests and goes the way it gets smaller (two or three steps, not a loop from 0).
 unsigned riceParam(uint64_t sum, uint32_t cnt, unsigned kmax, uint64_t& bits) {
-    unsigned best = 0;
-    uint64_t bestBits = (uint64_t)cnt + sum;
-    for (unsigned k = 1; k <= kmax; k++) {
-        uint64_t b = (uint64_t)cnt * (k + 1) + (sum >> k);
-        if (b >= bestBits) break;
-        bestBits = b;
-        best = k;
+    if (cnt == 0) {
+        bits = 0;
+        return 0;
     }
-    bits = bestBits;
-    return best;
+    unsigned sb = bitLength(sum), cb = bitLength(cnt);
+    unsigned k = sb > cb + 1 ? sb - cb - 1 : 0;  // about log2 of the mean
+    if (k > kmax) k = kmax;
+    uint64_t b = riceBits(sum, cnt, k);
+    while (k < kmax) {  // up while it gets smaller
+        uint64_t up = riceBits(sum, cnt, k + 1);
+        if (up >= b) break;
+        b = up;
+        k++;
+    }
+    while (k > 0) {  // down while it gets smaller
+        uint64_t down = riceBits(sum, cnt, k - 1);
+        if (down > b) break;  // equal: the smaller parameter, as before
+        b = down;
+        k--;
+    }
+    bits = b;
+    return k;
 }
 
 /// The fixed predictor that looks the cheapest for the samples {@code s} (one Rice parameter for the whole block is assumed); {@code bits} is the estimate
@@ -126,12 +150,18 @@ int bestOrder(const int32_t* s, int n, int depth, int32_t* r, uint64_t& bits) {
     memcpy(r, s, (size_t)n * sizeof(int32_t));
     int best = 0;
     uint64_t bestBits = (uint64_t)n * depth;
+    uint64_t previous = ~0ull;
     for (int k = 0; k <= maxOrder; k++) {
-        if (k > 0) {
-            for (int i = n - 1; i >= k; i--) r[i] = r[i] - r[i - 1];
-        }
         uint64_t sum = 0;
-        for (int i = k; i < n; i++) sum += fold(r[i]);
+        if (k == 0) {
+            for (int i = 0; i < n; i++) sum += fold(r[i]);
+        } else {
+            for (int i = n - 1; i >= k; i--) {  // the next difference and its sum in one pass
+                int32_t d = r[i] - r[i - 1];
+                r[i] = d;
+                sum += fold(d);
+            }
+        }
         uint64_t b;
         riceParam(sum, (uint32_t)(n - k), 30, b);
         b += (uint64_t)k * depth;
@@ -139,9 +169,26 @@ int bestOrder(const int32_t* s, int n, int depth, int32_t* r, uint64_t& bits) {
             bestBits = b < (uint64_t)n * depth ? b : (uint64_t)n * depth;
             best = k;
         }
+        if (b > previous) break;  // the cost has turned up: the higher orders do not get cheaper again for audio
+        previous = b;
     }
     bits = bestBits;
     return best;
+}
+
+/// A quick estimate of the size of the subframe for {@code s}: the fixed predictor of order 2 only (for the choice among left, right, mid and side, where the order does not matter much).
+uint64_t estimateBits(const int32_t* s, int n, int depth) {
+    bool constant = true;
+    for (int i = 1; i < n && constant; i++) constant = s[i] == s[0];
+    if (constant) return (uint64_t)depth;
+    if (n < 3) return (uint64_t)n * depth;
+    uint64_t sum = 0;
+    for (int i = 2; i < n; i++) sum += fold(s[i] - 2 * s[i - 1] + s[i - 2]);
+    uint64_t b;
+    riceParam(sum, (uint32_t)(n - 2), 30, b);
+    b += (uint64_t)2 * depth;
+    uint64_t verbatim = (uint64_t)n * depth;
+    return b < verbatim ? b : verbatim;
 }
 
 /// How many sample frames per partition the Rice partitioning of order {@code p} has, and whether it is allowed for a block of {@code n} with this predictor.
@@ -244,7 +291,7 @@ void writeSubframe(BitWriter& w, const int32_t* s, int n, int depth, int32_t* r,
     }
     w.put((uint32_t)(8 + plan.order), 6);
     w.put(0, 1);
-    residualOf(s, n, plan.order, r);
+    // r still holds the residual of the predictor of the plan (planSubframe made it for the same samples and nothing touched the buffer since)
     for (int i = 0; i < plan.order; i++) w.putSigned(s[i], (unsigned)depth);
     w.put((uint32_t)plan.method, 2);
     w.put((uint32_t)plan.partOrder, 4);
@@ -262,8 +309,13 @@ void writeSubframe(BitWriter& w, const int32_t* s, int n, int depth, int32_t* r,
         int to = (j + 1) * size;
         for (int i = from; i < to; i++) {
             uint32_t u = fold(r[i]);
-            w.unary(u >> k);
-            w.put(u, k);
+            uint32_t q = u >> k;
+            if (q + 1 + k <= 24) {
+                w.put((1u << k) | (u & ((1u << k) - 1)), q + 1 + k);  // q zero bits, a one, then k bits: one call
+            } else {
+                w.unary(q);
+                w.put(u, k);
+            }
         }
     }
 }
@@ -282,9 +334,19 @@ void putCodedNumber(std::vector<uint8_t>& out, uint32_t v) {
 
 /// One of the signals of a stereo block: 0 left, 1 right, 2 mid ((left + right) >> 1), 3 side (left - right).
 void makeSignal(const int16_t* pcm, int n, int which, int32_t* out) {
-    for (int i = 0; i < n; i++) {
-        int32_t l = pcm[2 * i], r = pcm[2 * i + 1];
-        out[i] = which == 0 ? l : which == 1 ? r : which == 2 ? (l + r) >> 1 : l - r;
+    switch (which) {
+        case 0:
+            for (int i = 0; i < n; i++) out[i] = pcm[2 * i];
+            break;
+        case 1:
+            for (int i = 0; i < n; i++) out[i] = pcm[2 * i + 1];
+            break;
+        case 2:
+            for (int i = 0; i < n; i++) out[i] = ((int32_t)pcm[2 * i] + pcm[2 * i + 1]) >> 1;
+            break;
+        default:
+            for (int i = 0; i < n; i++) out[i] = (int32_t)pcm[2 * i] - pcm[2 * i + 1];
+            break;
     }
 }
 
@@ -333,13 +395,13 @@ int FlacEncoder::encode(const int16_t* pcm, int frames, std::vector<uint8_t>& ou
         int32_t* x = sig_[0].data();
         uint64_t cL, cR, cM, cS;
         makeSignal(pcm, n, 0, x);
-        bestOrder(x, n, 16, r, cL);
+        cL = estimateBits(x, n, 16);
         makeSignal(pcm, n, 1, x);
-        bestOrder(x, n, 16, r, cR);
+        cR = estimateBits(x, n, 16);
         makeSignal(pcm, n, 2, x);
-        bestOrder(x, n, 16, r, cM);
+        cM = estimateBits(x, n, 16);
         makeSignal(pcm, n, 3, x);
-        bestOrder(x, n, 17, r, cS);
+        cS = estimateBits(x, n, 17);
         uint64_t best = cL + cR;
         assignment = 1;
         int which[2] = {0, 1};

@@ -349,3 +349,31 @@ TEST(flac_encoder_the_block_size_is_coded_the_short_way_up_to_256) {
     CHECK_EQ((int)(f[2] >> 4), 7);
     CHECK_EQ(((int)f[5] << 8) | f[6], 256);
 }
+
+namespace {
+/// Music-like stereo: a few partials with a slow change in level, a correlated second channel and a little noise.
+Pcm musicLike(int frames, int mode) {
+    Rng r;
+    Pcm p((size_t)frames * 2);
+    for (int i = 0; i < frames; i++) {
+        double t = i / 48000.0;
+        double env = 0.6 + 0.4 * sin(2 * M_PI * 1.3 * t);
+        double v = env * (6000 * sin(2 * M_PI * 220 * t) + 3000 * sin(2 * M_PI * 1320 * t) + 1500 * sin(2 * M_PI * 4400 * t));
+        double n1 = (double)((int)(r.next() % 801) - 400), n2 = (double)((int)(r.next() % 601) - 300);
+        double l = v + n1, rr = mode == 0 ? 0.8 * v + n2 : mode == 1 ? -v + n2 : mode == 2 ? 0.3 * v + 2 * n2 : n2;  // correlated, opposite, weakly correlated, unrelated
+        p[(size_t)i * 2] = (int16_t)lrint(l);
+        p[(size_t)i * 2 + 1] = (int16_t)lrint(rr);
+    }
+    return p;
+}
+}  // namespace
+
+TEST(flac_encoder_music_like_signals_stay_close_to_the_size_of_the_exhaustive_search) {
+    // the sizes in bytes of 20 blocks of 960 frames that the encoder that tried everything (all orders for all four signals, 64 partitions) wrote; a cheaper search may cost 3 % more
+    const size_t kReference[4] = {52729, 51641, 54824, 51297};
+    for (int mode = 0; mode < 4; mode++) {
+        Pcm pcm = musicLike(960 * 20, mode);
+        size_t bytes = roundTrip(pcm, 2, 48000, 960, "music like");
+        CHECK(bytes <= kReference[mode] + kReference[mode] * 3 / 100);
+    }
+}
